@@ -8,7 +8,7 @@ git sap — Copy-on-write Git worktrees for Apple Silicon Macs
   git sap new [--detach] <path> [<start-point>] [--include <dir>]...
   git sap list [--porcelain] [-z]
   git sap remove [--force] <path>
-  git sap warm <branch> [--slots <n>]  # keep 1–4 spares for a local branch
+  git sap warm <branch> [--slots <n>]  # keep n spares ready (default: 1)
   git sap cool                         # remove Sap's hook and unused spares
 
   git sap new -b feature/auth        # creates ../<repo>-feature-auth
@@ -27,7 +27,7 @@ Check for secrets and stale dependencies before copying.
 
 Prewarming is off by default. `git sap warm main` prepares a spare now
 and adds a local Git hook to refresh it when main changes.
-Use --slots 4 for four simultaneous checkouts. Each spare costs a full preparation.
+Use --slots for simultaneous checkouts. Each spare takes time and disk space.
 
   SAP_TRACE=1     Show prewarming, clone counts or the reason for using Git.
   SAP_PROFILE=1   Show timings.
@@ -205,7 +205,7 @@ priv fn run() -> u8 needs { Checkout }
         },
         ("warm", 1) => warm(words[0])?,
         ("warm", 3) if words[1] == "--slots" => {
-            let .Some(slots) = slot_count(words[2]) else { fail Problem { why: "--slots expects 1 to 4" } }
+            let .Some(slots) = slot_count(words[2]) else { fail Problem { why: "--slots expects a positive integer" } }
             warm(words[0], slots)?
         },
         ("cool", 0) => cool()?,

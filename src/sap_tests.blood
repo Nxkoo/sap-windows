@@ -224,6 +224,15 @@ test "attribute paths outlive the NUL-delimited Git response" {
     }
 }
 
+test "slot counts and zero-based directory names use the full unsigned range" {
+    assert slot_count("18446744073709551615") == .Some(std.u64.MAX)
+    assert slot_index("slot-18446744073709551614") == .Some(std.u64.MAX - 1)
+    assert slot_index("slot-0") == .Some(0)
+    for name in ["slot-", "slot-01", "slot-+1", "slot-1.old", "slot-18446744073709551615", "other-1"] {
+        assert slot_index(name).is_none()
+    }
+}
+
 test "only a configured Sap ref hook can enable prewarming" {
     let event = "hook.sap-prewarm.event\nreference-transaction\0"
     let config = hook_records("cmd")

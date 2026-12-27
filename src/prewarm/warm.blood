@@ -29,11 +29,9 @@ priv fn branch_tip(ref: str) -> Option<str> needs { std.sys.Process } fails { Pr
     .Some(one_line(decode_lossy(move result.stdout))?)
 }
 
-priv const MAX_SLOTS: u64 = 4
-
 priv fn slot_count(text: str) -> Option<u64> {
     let n = std.num.parse_u64(text) ?? return .None
-    if n >= 1 && n <= MAX_SLOTS && text == "$n" { .Some(n) } else { .None }
+    if n > 0 && text == "$n" { .Some(n) } else { .None }
 }
 
 @derive(std.Eq)

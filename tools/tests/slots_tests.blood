@@ -55,7 +55,7 @@ test "a damaged waiting slot cannot seed a refill or pass validation" {
     }
 }
 
-test "the slot limit is explicit and branch changes update every spare" {
+test "slot counts must be positive and branch changes update all eight spares" {
     provide { std.sys.Host, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sap-slot-count-")?
         defer tmp.close()?
@@ -63,27 +63,59 @@ test "the slot limit is explicit and branch changes update every spare" {
         let config = "${r.dir}/.git/config"
         let original = text(config)?
         let pool = "${r.dir}/.git/sap-pool-v1"
-        for value in ["0", "-1", "5", "two", "2.0", "18446744073709551616"] {
-            assert r.reject(["sap", "warm", "main", "--slots", value.clone()])?.contains("--slots")
+        for value in ["0", "-1", "01", "two", "2.0", "18446744073709551616"] {
+            let err = r.reject(["sap", "warm", "main", "--slots", value.clone()])?
+            assert err.contains("--slots expects a positive integer")
         }
         assert !std.sys.Fs.exists(pool)? && text(config)? == original
-        let _ = r.git(["sap", "warm", "main", "--slots", "3"])?
+        let _ = r.git(["sap", "warm", "main", "--slots", "8"])?
         assert r.reject(["sap", "warm", "main", "--slots", "2"])?.contains("git sap cool")
-        assert matching(pool, "slot-")?.len() == 3
+        assert matching(pool, "slot-")?.len() == 8
         put("${r.dir}/file", "next\n")?
         let _ = r.git(["-c", "hook.sap-prewarm.enabled=false", "commit", "-qam", "advance"])?
         let _ = r.git(["sap", "__refill", "refs/heads/main"])?
         let tip = r.rev()?
-        for i in 0..3 {
+        for i in 0..8 {
             assert text("$pool/slot-$i/ready")?.starts_with("$tip ")
             assert text("$pool/slot-$i/tree/file")? == "next\n"
         }
+        // Leave just the last spare ready, as if seven agents had claimed theirs.
+        for i in 0..7 { std.sys.Fs.remove_tree("$pool/slot-$i")? }
+        let last = std.sys.Fs.stat("$pool/slot-7/tree/keep")?.inode
+        let log = r.native(["-d", "../eighth"])?
+        wait_for_workers(log)?
+        assert log.contains("prewarmed checkout") && std.sys.Fs.stat(tmp.join("eighth/keep")?)?.inode == last
+        assert matching(pool, "slot-")?.len() == 8
         let _ = r.git(["sap", "cool"])?
         assert text(config)? == original && !std.sys.Fs.exists(pool)?
     }
 }
 
-test "a failed second preparation rolls back the first spare and hook" {
+test "claims stay in range and cool only removes recognized Sap spares" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("sap-sparse-pool-")?
+        defer tmp.close()?
+        let r = seed(tmp.path())?
+        let _ = r.git(["sap", "warm", "main", "--slots", "2"])?
+        let pool = "${r.dir}/.git/sap-pool-v1"
+        std.sys.Fs.rename("$pool/slot-0", "$pool/slot-1000000")?
+        std.sys.Fs.rename("$pool/slot-1", "$pool/slot-01")?
+        std.sys.Fs.create_dir_mode("$pool/slot-9", 0o700)?
+        put("$pool/slot-9/file", "mine")?
+        let log = r.native(["-d", "../miss"])?
+        wait_for_workers(log)?
+        assert !log.contains("prewarmed checkout")
+        assert std.sys.Fs.exists("$pool/slot-1/ready")?
+        assert !std.sys.Fs.exists("$pool/slot-1000000")?
+        std.sys.Fs.rename("$pool/slot-1", "$pool/slot-1000000")?
+        let _ = r.git(["sap", "cool"])?
+        assert !std.sys.Fs.exists("$pool/slot-1000000")?
+        assert text("$pool/slot-01/tree/file")? == "one\n"
+        assert text("$pool/slot-9/file")? == "mine"
+    }
+}
+
+test "a failed sixth preparation rolls back all five spares and the hook" {
     provide { std.sys.Host, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sap-slot-rollback-")?
         defer tmp.close()?
@@ -91,11 +123,11 @@ test "a failed second preparation rolls back the first spare and hook" {
         let config = "${r.dir}/.git/config"
         let original = text(config)?
         let pool = "${r.dir}/.git/sap-pool-v1"
-        r.env.insert("FIRST", "$pool/slot-0/ready")
+        r.env.insert("FIFTH", "$pool/slot-4/ready")
         let body = r#"case " $* " in
-    *" read-tree "*) if test -f "$FIRST"; then echo interrupted >&2; exit 1; fi ;;
+    *" read-tree "*) if test -f "$FIFTH"; then echo interrupted >&2; exit 1; fi ;;
 esac"#
-        let out = intercept(r, tmp.path(), body, ["warm", "main", "--slots", "2"])?
+        let out = intercept(r, tmp.path(), body, ["warm", "main", "--slots", "6"])?
         assert out.status is .Code { code: 1 } && out.stderr.contains("interrupted")
         assert text(config)? == original && !std.sys.Fs.exists(pool)?
     }
