@@ -208,7 +208,7 @@ priv fn registered(repo: Repo, stage: Stage, dest: str, args: Vec<str>, mode: Wo
     install(repo, stage, dest)?
     discard(stage)
     mark(mut timings, "install")
-    trace("APFS: ${counts.shared} cloned, ${counts.total - counts.shared} written by Git (attempted ${counts.bulk} in flat directories)")
+    trace("APFS: ${counts.shared} cloned, ${counts.total - counts.shared} written by Git (attempted ${counts.bulk} in directory clones)")
     0
 }
 

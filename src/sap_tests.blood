@@ -391,8 +391,8 @@ test "each planned file is claimed exactly once at every pool width" {
 
 test "a bulk clone requires exactly the expected regular files" {
     let name: view str = "only"
-    let names: Set<view str> = Set.new()
-    let _ = names.insert(move name)
+    let names: Map<view str, std.sys.FileKind> = Map.new()
+    names.insert(move name, .File)
     let file = std.sys.DirEntry { name: "only", kind: .File }
     assert exact_files(names, [file.clone()])
     assert !exact_files(names, [])
@@ -420,16 +420,18 @@ test "a directory clone checks the same filenames before and after copying" {
             entries.push(Entry { path: "source/$name", mode: 0o666, offset: 0 })
         }
         std.sys.write_text("$src/untracked", "private")?
-        assert clone_leaf(src, dst, entries, ids, mode)? is .PerFile
+        let dirs: Vec<Directory> = [Directory { path: "source", files: ids.clone() }]
+        assert clone_tree(src, dst, dirs, 0, entries, mode)? is .PerFile
         assert !std.sys.Fs.exists(dst)?
         std.sys.Fs.remove("$src/untracked")?
-        assert clone_leaf(src, dst, entries, ids, mode)? is .Directory
-        let dir = open_dir(src)?
+        assert clone_tree(src, dst, dirs, 0, entries, mode)? is .Directory
+        let dir = open_dir(dst)?
         defer dir.close_quiet()
-        let .Some(names) = eligible_leaf(dir, entries, ids, mode)? else { fail Problem { why: "ineligible source" } }
-        assert intact_leaf(dst, names, mode)?
+        assert matches_tree(dir, dirs, 0, entries, mode, false)?
         std.sys.Fs.rename("$dst/$stem-2", "$dst/other")?
-        assert !intact_leaf(dst, names, mode)?
+        let after = open_dir(dst)?
+        defer after.close_quiet()
+        assert !matches_tree(after, dirs, 0, entries, mode, false)?
     }
 }
 

@@ -1,5 +1,39 @@
 namespace tools
 
+test "nested clones verify edited files and split around ignored descendants" {
+    provide { std.sys.Host, std.os.Libc, Darwin } {
+        let tmp = std.r#test.TempDir.with_prefix("sap-subtree-")?
+        defer tmp.close()?
+        let r = seed(tmp.path())?
+        // Each leaf is too small to clone individually. Both halves qualify
+        // as subtrees until an extra directory appears on the left.
+        for half in ["left", "right"] {
+            for i in 0..4 {
+                let path = "${r.dir}/assets/$half/part-$i"
+                std.sys.Fs.make_dir_all(path)?
+                put("$path/data", std.text.repeat("01234567", 4096))?
+            }
+        }
+        r.commit()?
+        put("${r.dir}/assets/left/part-0/data", std.text.repeat("76543210", 4096))?
+        let first = r.native(["-d", "../first"])?
+        assert first.contains("attempted 8 in directory clones")
+        let cache = "${r.dir}/assets/left/part-3/cache"
+        std.sys.Fs.make_dir_all(cache)?
+        put("$cache/secret", "local")?
+        let second = r.native(["-d", "../second"])?
+        assert second.contains("attempted 4 in directory clones")
+        let expected = tmp.join("first")?
+        compare(r, expected)?
+        assert contents(tmp.join("second")?)? == contents(expected)?
+        let copy = tmp.join("second/assets/right/part-1/data")?
+        let source = "${r.dir}/assets/right/part-1/data"
+        assert allocation(copy)?.clone_id == allocation(source)?.clone_id
+        assert std.sys.Fs.stat(copy)?.file_id() != std.sys.Fs.stat(source)?.file_id()
+        assert !std.sys.Fs.exists(tmp.join("second/assets/left/part-3/cache")?)?
+    }
+}
+
 test "directory clones preserve committed spelling after a case-only rename" {
     provide { std.sys.Host, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sap-spelling-")?
@@ -26,7 +60,7 @@ test "relative registration and a same-size edit after a directory clone" {
             std.sys.Fs.write("${r.dir}/dir/data-$i", Vec.filled(5000, i.to_u8()))?
         }
         r.commit()?
-        assert r.native(["-d", "../wt"])?.contains("121 in flat directories")
+        assert r.native(["-d", "../wt"])?.contains("121 in directory clones")
         let wt = tmp.join("wt")?
         compare(r, wt)?
         put("$wt/dir/data-52", std.text.repeat("X", 5000))?
@@ -48,7 +82,7 @@ test "bulk validation repairs dirty files, wrong modes and tags" {
         put("$src/data-0", std.text.repeat("x", 524288))?
         chmod("$src/data-1", 0o755)?
         tag(r, "$src/data-2")?
-        assert r.native(["-d", "../wt"])?.contains("11 in flat directories")
+        assert r.native(["-d", "../wt"])?.contains("11 in directory clones")
         let wt = tmp.join("wt")?
         compare(r, wt)?
         assert untagged(r, "$wt/dir/data-2")?
@@ -95,7 +129,7 @@ test "extra entries and nonregular donors prevent directory cloning" {
         std.sys.Fs.remove("$dir/alias/7")?
         std.sys.Fs.symlink("$dir/alias/1", "$dir/alias/7")?
         tag(r, "$dir/tagged")?
-        assert r.native(["-d", "../wt"])?.contains("0 in flat directories")
+        assert r.native(["-d", "../wt"])?.contains("0 in directory clones")
         let wt = tmp.join("wt")?
         compare(r, wt)?
         assert untagged(r, "$wt/tagged")?
@@ -148,7 +182,7 @@ test "single worker and individual clones report timings" {
         for i in 0..20 { std.sys.Fs.write("${r.dir}/dir/$i", Vec.filled(8192, i.to_u8()))? }
         r.commit()?
         let log = r.native(["-d", "../wt"])?
-        assert log.contains("0 in flat directories")
+        assert log.contains("0 in directory clones")
         assert log.split("sap: worker ").len() - 1 == 1
         assert log.contains("time workers")
         compare(r, tmp.join("wt")?)?

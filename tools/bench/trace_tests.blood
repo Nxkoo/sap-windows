@@ -1,7 +1,7 @@
 namespace tools
 
 test "checkout traces separate verification, fallback and elapsed phases" {
-    let sap = trace("sap", "sap: time flat-dir 715 us\nsap: APFS: 4 cloned, 1 written by Git (attempted 4 in flat directories)\n")?
+    let sap = trace("sap", "sap: time flat-dir 715 us\nsap: APFS: 4 cloned, 1 written by Git (attempted 4 in directory clones)\n")?
     assert sap.backend.counts.get("verified")? == 4
     assert sap.backend.counts.get("git_written")? == 1
     assert sap.backend.counts.get("bulk_candidates")? == 4

@@ -48,56 +48,69 @@ priv fn clone_file(from: str, to: str)
     true
 }
 
-priv fn exact_files(names: Set<view str>, files: Vec<std.sys.DirEntry>) -> bool {
+priv fn exact_files(names: Map<view str, std.sys.FileKind>, files: Vec<std.sys.DirEntry>) -> bool {
     if names.len() != files.len() { return false }
     for file in files {
-        if !(file.kind is .File) || !names.contains(file.name) { return false }
+        if names.lookup(file.name) != .Some(file.kind) { return false }
     }
     true
 }
 
-// Only flat leaf directories with exactly the expected regular files qualify.
-priv fn eligible_leaf(dir: std.os.DirFd, entries: Vec<Entry>, ids: Vec<u64>, mode: u16)
-    -> Option<Set<view str>> from { entries } needs { Darwin, std.os.Libc } fails { std.os.Errno } {
+// APFS counts all children, including names that list_dir cannot decode.
+// Also compare exact spelling: case-insensitive lookups alone are insufficient.
+priv fn matches_tree(dir: std.os.DirFd, dirs: Vec<Directory>, i: u64, entries: Vec<Entry>,
+                     mode: u16, source: bool, depth: u64 = 0)
+    -> bool needs { Darwin, std.os.Libc } fails { std.os.Errno } {
+    if depth > 32 { return false }
     let stat = dir.borrow().fstat()?
+    let count = dirs[i].files.len() + dirs[i].children.len()
     if std.sys.stat_flags(stat) != 0 || (std.sys.stat_mode(stat) & 0o7777) != mode
-        || std.sys.stat_nlink(stat) != ids.len() + 2 || !plain(dir.raw_fd()) { return .None }
-    let names: Set<view str> = Set.with_capacity(ids.len())
-    for id in ids {
-        let .Some(name) = std.path.file_name_view(entries[id].path) else { return .None }
-        if !names.insert(move name) { return .None }
+        || std.sys.stat_nlink(stat) != count + 2 || !plain(dir.raw_fd()) { return false }
+    let names: Map<view str, std.sys.FileKind> = Map.with_capacity(count)
+    for id in dirs[i].files {
+        let .Some(name) = std.path.file_name_view(entries[id].path) else { return false }
+        names.insert(move name, .File)
+    }
+    for child in dirs[i].children {
+        let .Some(name) = std.path.file_name_view(dirs[child].path) else { return false }
+        names.insert(move name, .Dir)
     }
     let files = dir.list_dir()?
-    if !exact_files(names, files) { return .None }
-    for file in files {
-        let info = dir.fstatat(file.name, std.os.AT_SYMLINK_NOFOLLOW)?
-        if std.sys.stat_flags(info) != 0 || !(std.sys.stat_meta(info).kind is .File) { return .None }
+    if names.len() != count || !exact_files(names, files) { return false }
+    // Workers check file metadata again on the private copy while hashing.
+    if source {
+        for file in files {
+            if file.kind is .Dir { continue }
+            let info = dir.fstatat(file.name, std.os.AT_SYMLINK_NOFOLLOW)?
+            if std.sys.stat_flags(info) != 0 || std.sys.stat_nlink(info) != 1
+                || !(std.sys.stat_meta(info).kind is .File) { return false }
+        }
     }
-    .Some(names)
-}
-
-priv fn intact_leaf(dest: str, names: Set<view str>, mode: u16)
-    -> bool needs { Darwin, std.os.Libc } fails { std.os.Errno } {
-    let copy = open_dir(dest)?
-    defer copy.close_quiet()
-    let info = copy.borrow().fstat()?
-    let ls = std.os.list_dir_lossless(dest)?
-    std.sys.stat_flags(info) == 0 && (std.sys.stat_mode(info) & 0o7777) == mode
-        && plain(copy.raw_fd()) && ls.invalid.is_empty() && exact_files(names, ls.entries)
+    for child in dirs[i].children {
+        let .Some(name) = std.path.file_name_view(dirs[child].path) else { return false }
+        let fd = dir.open_at_bytes(name, std.os.o_nofollow() | std.os.o_directory(), 0)?
+        let sub = std.os.DirFd.from_raw(std.os.into_raw(move fd))
+        defer sub.close_quiet()
+        if !matches_tree(sub, dirs, child, entries, mode, source, depth + 1)? { return false }
+    }
+    true
 }
 
 // Before a directory is cloned we can still try individual files.
 // Once it exists, any uncertainty about its contents invalidates the stage.
-priv fn clone_leaf(from: str, dest: str, entries: Vec<Entry>, ids: Vec<u64>, mode: u16)
+priv fn clone_tree(from: str, dest: str, dirs: Vec<Directory>, i: u64, entries: Vec<Entry>, mode: u16)
     -> CloneMethod needs { Darwin, std.os.Libc, std.sys.FsSys } fails { Problem } {
     let .Ok(dir) = try open_dir(from) else { return .PerFile }
     defer dir.close_quiet()
-    let .Some(names) = eligible_leaf(dir, entries, ids, mode) ?? .None else { return .PerFile }
+    if !(matches_tree(dir, dirs, i, entries, mode, true) ?? false) { return .PerFile }
     clone_fd(dir.raw_fd(), dest) catch { std.os.Errno { .. } => return .PerFile }
-    let valid = intact_leaf(dest, names, mode) catch {
+    let copy = open_dir(dest) catch {
         std.os.Errno { .. } => fail Problem { why: "cannot inspect cloned directory: $dest" },
     }
-    if !valid { fail Problem { why: "unexpected content in cloned directory: $dest" } }
+    defer copy.close_quiet()
+    if !(matches_tree(copy, dirs, i, entries, mode, false) ?? false) {
+        fail Problem { why: "unexpected content in cloned directory: $dest" }
+    }
     .Directory
 }
 

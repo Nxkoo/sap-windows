@@ -54,7 +54,7 @@ priv fn verify_clone(job: Job, dest: str, oid: [u8], mode: u16, mut buffer: std.
     defer std.os.close_quiet(move fd)
     let stat = fd.fstat()?
     let meta = std.sys.stat_meta(stat)
-    if !(meta.kind is .File) || std.sys.stat_flags(stat) != 0 {
+    if !(meta.kind is .File) || meta.nlink != 1 || std.sys.stat_flags(stat) != 0 {
         fail Problem { why: "unexpected clone metadata: $dest" }
     }
     let blob = if plain(fd.borrow().raw_fd()) {
