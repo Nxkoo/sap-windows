@@ -1,5 +1,73 @@
 namespace sap
 
+test "only SAP_TRACE=1 writes diagnostics and only to stderr" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        trace("unset")
+        for value in ["true", "0", "01"] {
+            std.sys.Env.Test.set("SAP_TRACE", value)
+            trace("disabled")
+        }
+        std.sys.Env.Test.set("SAP_TRACE", "1")
+        trace("prewarmed checkout")
+        std.sys.Env.Test.unset("SAP_TRACE")
+        trace("unset again")
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+        assert std.sys.Stdio.Capture.stderr_text()? == "sap: prewarmed checkout\n"
+    }
+}
+
+test "scratch isolates the Git index and discard removes only the stage" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        let repo = Repo { root: "/r", admin: "/r/.git", common: "/r/.git", commit: "", hook: "" }
+        std.sys.Fs.make_dir_all(repo.admin)?
+        std.sys.write_text("/r/.git/index", "original")?
+        std.sys.Env.Test.set("GIT_INDEX_FILE", "/r/.git/index")
+        std.sys.Env.Test.set("LANG", "C")
+        let stage = scratch(repo)?
+        assert stage.env.len() == 2 && stage.env.contains("LANG=C")
+        assert stage.env.contains("GIT_INDEX_FILE=${stage.index}")
+        assert std.sys.Env.var("GIT_INDEX_FILE") is .Some("/r/.git/index")
+        std.sys.Fs.create_dir(stage.tree)?
+        std.sys.write_text(stage.index, "private")?
+        discard(stage)
+        assert !std.sys.Fs.exists(stage.dir)?
+        assert std.sys.Fs.read_text("/r/.git/index")? == "original"
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+    }
+}
+
+test "only an explicit empty directory passes destination checks" {
+    provide { std.sys.MemFs } {
+        check_destination("/new", true)?
+        std.sys.Fs.create_dir("/new")?
+        check_destination("/new", false)?
+        let inferred: Option<()> = try check_destination("/new", true)
+        assert inferred.is_none()
+        std.sys.Fs.symlink("new", "/alias")?
+        let link: Option<()> = try check_destination("/alias", false)
+        assert link.is_none()
+        std.sys.write_text("/new/theirs", "keep")?
+        let occupied: Option<()> = try check_destination("/new", false)
+        assert occupied.is_none()
+        assert std.sys.Fs.read_text("/new/theirs")? == "keep"
+    }
+}
+
+test "lock cleanup leaves a competitor's replacement in place" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let path = "/index.lock"
+        let fd = std.sys.Fs.open(path, .CreateNew)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.rename(path, "/old")?
+        std.sys.write_text(path, "theirs")?
+        release_lock(path, fd)
+        assert std.sys.Fs.read_text(path)? == "theirs"
+        assert std.sys.Stdio.Capture.stderr_text()? == "sap: lock at /index.lock changed; leaving it alone\n"
+        release_lock("/old", fd)
+        assert !std.sys.Fs.exists("/old")?
+    }
+}
+
 test "pool records distinguish empty files from missing, unsafe and unreadable inputs" {
     provide { std.sys.MemFs } {
         make_private("/pool")?
