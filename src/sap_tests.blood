@@ -232,7 +232,7 @@ test "path scanning agrees with checking each split component" (seed: u64, mut t
         path.push(parts[t.pick(parts.len())])
     }
     let valid = true
-    for part in path.split("/") {
+    for part in path.split_views("/") {
         if part.is_empty() || part == "." || part == ".." || std.text.eq_ignore_ascii_case(part, ".git") {
             valid = false
         }
@@ -243,8 +243,8 @@ test "path scanning agrees with checking each split component" (seed: u64, mut t
 test "only unconverted text can share after a raw comparison" {
     let p = conversions("a\0eol\0crlf\0a\0text\0auto\0b\0text\0auto\0c\0text\0unset\0")?
     assert p.checkout.contains("a")
-    assert p.text.lookup("b") is .Some(.Auto)
-    assert p.text.lookup("c") is .Some(.Raw)
+    assert p.text.get_view_str("b") is .Some(.Auto)
+    assert p.text.get_view_str("c") is .Some(.Raw)
     assert (try conversions("x\0filter\0lfs\0")).is_err()
     assert (try conversions("x\0eol\0")).is_err()
     assert (try conversions("x\0eol\0lf")).is_err()
@@ -252,8 +252,8 @@ test "only unconverted text can share after a raw comparison" {
 
 test "unset text overrides inherited LF regardless of attribute order" {
     let p = conversions("a\0text\0unset\0a\0eol\0lf\0b\0eol\0lf\0b\0text\0unset\0c\0eol\0lf\0")?
-    assert p.text.lookup("a") is .Some(.Raw) && p.text.lookup("b") is .Some(.Raw)
-    assert p.text.lookup("c") is .Some(.Normalize)
+    assert p.text.get_view_str("a") is .Some(.Raw) && p.text.get_view_str("b") is .Some(.Raw)
+    assert p.text.get_view_str("c") is .Some(.Normalize)
     assert p.checkout.is_empty()
 }
 

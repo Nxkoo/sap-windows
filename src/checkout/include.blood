@@ -17,10 +17,10 @@ priv fn first_unignored(cmd: std.sys.Command, input: str, dirs: Vec<str>) -> Opt
 // cannot put the destination or a separate Git directory inside the donor.
 priv fn contains_parent(dir: std.sys.Stat, path: str) -> bool
     needs { std.sys.Fs } fails { std.sys.IoError } {
-    let parent = std.path.parent_view(path) ?? ""
-    while !parent.is_empty() {
+    let ancestor = std.path.parent_view(path)
+    while ancestor is .Some(parent) && !parent.is_empty() {
         if std.sys.Fs.stat(parent)?.file_id() == dir.file_id() { return true }
-        parent = std.path.parent_view(parent) ?? ""
+        ancestor = std.path.parent_view(parent)
     }
     false
 }
@@ -100,6 +100,7 @@ priv fn stays_inside(target: str, depth: u64) -> bool {
 
 priv fn included_file(dir: std.os.DirFd, path: str, name: str, expected: std.sys.Stat)
     -> std.os.Fd needs { std.os.Libc, Darwin } fails { Problem, std.os.Errno } {
+    // Blood's open_at_bytes adds O_CLOEXEC. Refuse symlinks and never block on a FIFO.
     let fd = dir.open_at_bytes(name, std.os.o_nofollow() | std.os.O_NONBLOCK, 0)?
     errdefer std.os.close_quiet(move fd)
     let raw = fd.fstat()?
@@ -111,7 +112,7 @@ priv fn included_file(dir: std.os.DirFd, path: str, name: str, expected: std.sys
 
 // A directory clone preserves the donor's permissions. Only use it when
 // mkdir under the caller's umask would give the same result.
-priv fn clone_leaf(src: std.os.DirFd, parent: std.os.DirFd, leaf: str, dir: IncludedDir, mask: u16, root: str)
+priv fn clone_leaf(src: std.os.DirFd, parent: std.os.DirFd, leaf: view str, dir: IncludedDir, mask: u16, root: str)
     -> bool needs { std.os.Libc, std.sys.FsSys, Darwin } fails { Problem, std.os.Errno } {
     if dir.children.len() < 4 || (dir.meta.mode & 0o7777) != mask || mask & 0o700 != 0o700
         || !plain(src.raw_fd()) { return false }
@@ -127,7 +128,7 @@ priv fn clone_leaf(src: std.os.DirFd, parent: std.os.DirFd, leaf: str, dir: Incl
     }
     // A failed syscall leaves the destination absent. After success every
     // validation error must abort the stage, never retry into the copy.
-    let _ = std.sys.FsSys.fclonefileat(src.raw_fd(), parent.raw_fd(), leaf, CLONE_NOOWNERCOPY) catch {
+    let _ = std.sys.FsSys.fclonefileat(src.raw_fd(), parent.raw_fd(), leaf.to_owned(), CLONE_NOOWNERCOPY) catch {
         std.os.Errno { .. } => return false,
     }
     true
@@ -193,9 +194,10 @@ priv fn copy_children(repo: Repo, stage: Stage, path: str, depth: u64, device: u
     // include_roots already made the top-level directories for check-ignore.
     // Create each descendant only once, when we know whether it can be batched.
     if depth > 0 {
-        let parent = open_dir("${stage.tree}/${std.path.parent_view(path) ?? ""}")?
+        let .Some(base) = std.path.parent_view(path) else { fail Problem { why: "invalid include path: $path" } }
+        let .Some(leaf) = std.path.file_name_view(path) else { fail Problem { why: "invalid include path: $path" } }
+        let parent = open_dir("${stage.tree}/$base")?
         defer parent.close_quiet()
-        let leaf = std.path.file_name(path) ?? ""
         if bulk_mode is .Some(mask) && std.sys.stat_flags(info) == 0
             && clone_leaf(src, parent, leaf, dir, mask, repo.root)? {
             dir.bulk = true
@@ -220,7 +222,9 @@ priv fn copy_children(repo: Repo, stage: Stage, path: str, depth: u64, device: u
             .Symlink => {
                 let buf: [u8; 1024] = [0; 1024]
                 let size = std.os.readlinkat(src, name, mut buf)?
-                let target = std.bytes.to_str(buf[0..size]) ?? ""
+                let target = std.bytes.to_str(buf[0..size]) catch {
+                    std.Malformed { .. } => fail Problem { why: "unsafe symlink: $path/$name" },
+                }
                 if size == buf.len() || !stays_inside(target, depth) {
                     fail Problem { why: "unsafe symlink: $path/$name" }
                 }

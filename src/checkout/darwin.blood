@@ -13,7 +13,6 @@ priv const O_NOFOLLOW_ANY: i32 = 0x20000000
 priv const XATTR_NOFOLLOW: i32 = 0x0001
 priv const XATTR_NOFOLLOW_ANY: i32 = 0x0040
 priv const CLONE_NOOWNERCOPY: u32 = 2
-priv const RENAME_EXCL: u32 = 4
 priv const RENAME_NOFOLLOW_ANY: u32 = 16
 
 // O_NOFOLLOW_ANY covers every component of the path, including ancestors.
@@ -84,7 +83,8 @@ priv fn clone_file(from: str, to: str)
 priv fn exact_files(names: Map<view str, std.sys.FileKind>, files: Vec<std.sys.DirEntry>) -> bool {
     if names.len() != files.len() { return false }
     for file in files {
-        if names.lookup(file.name) != .Some(file.kind) { return false }
+        let .Some(kind) = names.get_view(file.name) else { return false }
+        if kind != file.kind { return false }
     }
     true
 }
@@ -121,8 +121,7 @@ priv fn matches_tree(dir: std.os.DirFd, dirs: Vec<Directory>, i: u64, entries: V
     }
     for child in dirs[i].children {
         let .Some(name) = std.path.file_name_view(dirs[child].path) else { return false }
-        let fd = dir.open_at_bytes(name, std.os.o_nofollow() | std.os.o_directory(), 0)?
-        let sub = std.os.DirFd.from_raw(std.os.into_raw(move fd))
+        let sub = dir.open_dir_at_nofollow_bytes(name)?
         defer sub.close_quiet()
         if !matches_tree(sub, dirs, child, entries, mode, source, depth + 1)? { return false }
     }
@@ -148,7 +147,7 @@ priv fn clone_tree(from: str, dest: str, dirs: Vec<Directory>, i: u64, entries: 
 }
 
 priv fn publish(from: str, to: str) needs { std.sys.FsSys } fails { Problem } {
-    let _ = std.sys.FsSys.renamex_np(from, to, RENAME_EXCL | RENAME_NOFOLLOW_ANY) catch {
+    let _ = std.sys.FsSys.renamex_np(from, to, std.os.RENAME_EXCL | RENAME_NOFOLLOW_ANY) catch {
         std.os.Errno { code } => fail Problem { why: "cannot install $to exclusively (errno $code)" },
     }
 }

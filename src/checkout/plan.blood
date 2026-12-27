@@ -7,21 +7,24 @@ priv fn donor_root(repo: Repo) -> str
     needs { std.sys.Process, std.sys.Fs } fails { Problem, std.sys.IoError } {
     let list = capture(git(["worktree", "list", "--porcelain", "-z"]))?
     let head = "HEAD ${repo.commit}"
-    let candidate = ""
-    for record in list.split("\0\0") {
-        let fields = record.split_views("\0")
-        if fields.len() < 2 || fields[1] != head || !fields[0].starts_with("worktree /") { continue }
-        let root: view str = fields[0]["worktree ".len()..fields[0].len()]
+    let candidate: Option<str> = .None
+    for record in list.split_views("\0\0") {
+        if !record.starts_with("worktree /") { continue }
+        let end = record.find("\0") ?? continue
+        let stop = record.find_from("\0", end + 1) ?? record.len()
+        if record[end + 1..stop] != head { continue }
+        let root: view str = record["worktree ".len()..end]
         if root == repo.root { return repo.root.clone() }
-        if candidate.is_empty() && !record.contains("\0prunable") { candidate = root.to_owned() }
+        if candidate.is_none() && !record.contains("\0prunable") { candidate = .Some(root.to_owned()) }
     }
-    if candidate.is_empty() || std.sys.Fs.lstat(candidate)?.dev != std.sys.Fs.stat(repo.admin)?.dev {
+    let .Some(path) = candidate else { return repo.root.clone() }
+    if std.sys.Fs.lstat(path)?.dev != std.sys.Fs.stat(repo.admin)?.dev {
         return repo.root.clone()
     }
     // A stale registration can point at another repository or its subdirectory.
-    let found = inspect(candidate)?
-    if found.root == candidate && found.common == repo.common && found.commit == repo.commit {
-        move candidate
+    let found = inspect(path)?
+    if found.root == path && found.common == repo.common && found.commit == repo.commit {
+        move found.root
     } else {
         repo.root.clone()
     }
@@ -43,11 +46,11 @@ priv fn directories(entries: Vec<Entry>, policy: Policy) -> Vec<Directory> {
     by_path.insert("", 0)
     for i in 0..entries.len() {
         let path: view str = entries[i].path
-        let base = std.path.file_name_view(path) ?? ""
+        let .Some(base) = std.path.file_name_view(path) else { continue }
         if entries[i].kind is .Symlink || std.text.eq_ignore_ascii_case(base, ".gitattributes")
             || policy.checkout.contains(path) { continue }
-        let dir = std.path.parent_view(path) ?? ""
-        if by_path.lookup(dir) is .Some(id) {
+        let .Some(dir) = std.path.parent_view(path) else { continue }
+        if by_path.get_cloned_str(dir) is .Some(id) {
             dirs[id].files.push(i)
             continue
         }
@@ -57,7 +60,7 @@ priv fn directories(entries: Vec<Entry>, policy: Policy) -> Vec<Directory> {
         loop {
             let end = std.bytes.find_byte(bytes, start, bytes.len(), '/')
             let prefix: view str = dir[0..end]
-            if by_path.lookup(prefix) is .Some(id) {
+            if by_path.get_cloned_str(prefix) is .Some(id) {
                 parent = id
             } else {
                 let id = dirs.len()
@@ -116,7 +119,7 @@ priv fn plan(donor: str, stage: Stage, entries: Vec<Entry>, policy: Policy, mask
         for result in move results {
             let i = level[k]
             methods[i] = result?
-            if methods[i] is .PerFile { next.append_cloned(dirs[i].children) }
+            if methods[i] is .PerFile { next.append_copy(dirs[i].children) }
             k += 1
         }
         level = move next
@@ -125,7 +128,7 @@ priv fn plan(donor: str, stage: Stage, entries: Vec<Entry>, policy: Policy, mask
     for i in 0..dirs.len() {
         if methods[dirs[i].parent] is .Directory { methods[i] = .Directory }
         for id in dirs[i].files {
-            jobs.push(Job { id, method: methods[i], text: policy.text.lookup(entries[id].path) ?? .Raw })
+            jobs.push(Job { id, method: methods[i], text: policy.text.get_cloned_str(entries[id].path) ?? .Raw })
         }
     }
     jobs
