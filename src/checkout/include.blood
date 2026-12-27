@@ -118,8 +118,9 @@ priv fn clone_leaf(src: std.os.DirFd, parent: std.os.DirFd, leaf: str, dir: Incl
     for (_, st) in dir.children {
         if !(st.kind is .File) || st.mode & 0o400 == 0 { return false }
     }
+    let path = attribute_path(root, dir.path)
     for (name, _) in dir.children {
-        if !plain_path("$root/${dir.path}/$name") { return false }
+        if !plain_path(mut path, name) { return false }
     }
     if std.sys.stat_meta(src.borrow().fstat()?) != dir.meta {
         fail Problem { why: "directory changed before cloning: ${dir.path}" }
@@ -149,6 +150,7 @@ priv fn check_leaf(dst: std.os.DirFd, dir: IncludedDir, root: str)
         if !(file.kind is .File) { fail Problem { why: "unexpected entry: ${dir.path}/${file.name}" } }
         names.insert(move file.name)
     }
+    let path = attribute_path(root, dir.path)
     for (name, st) in dir.children {
         if !names.contains(name) { fail Problem { why: "missing cloned file: ${dir.path}/$name" } }
         let info = dst.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)?
@@ -158,7 +160,7 @@ priv fn check_leaf(dst: std.os.DirFd, dir: IncludedDir, root: str)
             || std.sys.stat_flags(info) != 0 {
             fail Problem { why: "unexpected clone metadata: ${dir.path}/$name" }
         }
-        if !plain_path("$root/${dir.path}/$name") {
+        if !plain_path(mut path, name) {
             let fd = included_file(dst, dir.path, name, copy)?
             std.os.close_quiet(move fd)
         }

@@ -5,7 +5,7 @@ namespace sap
 priv shareable extern service Darwin {
     fn attributes(fd: i32, mut names: [u8], options: i32) -> i64
         fails { std.os.Errno } = "flistxattr";
-    fn path_attributes(path: std.ffi.CStr, mut names: [u8], options: i32) -> i64
+    fn path_attributes(@ptr path: [u8], mut names: [u8], options: i32) -> i64
         fails { std.os.Errno } = "listxattr";
 }
 
@@ -39,16 +39,30 @@ priv fn plain(fd: i32) -> bool needs { Darwin } {
     plain_names(names, n)
 }
 
-// A directory clone needs no file handles. Refuse symlinks in ancestors
-// and inspect the last component itself. Callers can retry by descriptor
-// when the full path is too long or the system rejects these flags.
-priv fn plain_path(path: str) -> bool needs { Darwin } {
-    provide { std.mem.Arena } {
-        let .Ok(name) = try std.ffi.CStr.from_str(path) else { return false }
-        let names: [u8; 256] = [0; 256]
-        let n = Darwin.path_attributes(name, mut names, XATTR_NOFOLLOW | XATTR_NOFOLLOW_ANY) ?? -1
-        plain_names(names, n)
-    }
+// Keep one directory prefix and room for an ordinary filename and NUL.
+priv struct AttributePath { bytes: std.bytes.Bytes, prefix: u64 }
+
+priv fn attribute_path(root: str, dir: str) -> AttributePath {
+    let prefix = root.len() + dir.len() + 2
+    let bytes = std.bytes.Bytes.with_capacity(prefix + 256)
+    bytes.push_str(root)
+    bytes.push_byte('/')
+    bytes.push_str(dir)
+    bytes.push_byte('/')
+    AttributePath { bytes: move bytes, prefix }
+}
+
+// listxattr borrows the terminated buffer only for this call. Refuse interior
+// NULs and symlink ancestors. Callers can retry long paths by descriptor.
+priv fn plain_path(mut path: AttributePath, name: str) -> bool needs { Darwin } {
+    path.bytes.truncate(path.prefix)
+    path.bytes.push_str(name)
+    let end = path.bytes.len()
+    if std.bytes.find_byte(path.bytes, 0, end, 0) != end { return false }
+    path.bytes.push_byte(0)
+    let names: [u8; 256] = [0; 256]
+    let n = Darwin.path_attributes(path.bytes, mut names, XATTR_NOFOLLOW | XATTR_NOFOLLOW_ANY) ?? -1
+    plain_names(names, n)
 }
 
 // Open once, then inspect and clone that exact descriptor. A donor replaced

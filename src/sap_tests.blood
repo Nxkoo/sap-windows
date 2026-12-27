@@ -105,6 +105,29 @@ test "include detects file edits and directory additions after copying" {
     }
 }
 
+@budget(max_heap_allocs: 0)
+priv fn check_attribute_path(mut path: AttributePath, name: str) -> bool needs { Darwin } {
+    plain_path(mut path, name)
+}
+
+test "attribute checks reuse the terminated path across different filename lengths" {
+    provide { std.sys.Host, Darwin } {
+        let tmp = std.r#test.TempDir.with_prefix("sap-attrs-")?
+        defer tmp.close()?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        std.sys.Fs.create_dir("$root/cache")?
+        let long = "long name with spaces and λ"
+        std.sys.write_text("$root/cache/$long", "")?
+        std.sys.write_text("$root/cache/x", "")?
+        let path = attribute_path(root, "cache")
+        assert check_attribute_path(mut path, long)
+        assert check_attribute_path(mut path, "x")
+        assert !check_attribute_path(mut path, "x\0other")
+        assert !check_attribute_path(mut path, "missing")
+        assert check_attribute_path(mut path, long)
+    }
+}
+
 test "a batched include checks both the private copy and the original files" {
     provide { std.sys.Host, std.os.Libc, std.sys.FsSys, Darwin } {
         let tmp = std.r#test.TempDir.with_prefix("sap-include-leaf-")?
