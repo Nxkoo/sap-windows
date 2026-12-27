@@ -27,9 +27,11 @@ priv fn check_config(text: str) -> Warming fails { Problem } {
     let hook_enabled = true
     let hook: Warming = .Available
     let symlinks = true
-    for pair in text.split_views("\0") {
-        if pair.is_empty() { continue }
-        let (key, value) = config_pair(pair)
+    let start = 0u64
+    while start < text.len() {
+        let end = text.find_from("\0", start) ?? fail Problem { why: "truncated Git configuration" }
+        let (key, value) = config_pair(text[start..end])
+        start = end + 1
         let enabled = value is .Some(v) && std.text.eq_ignore_ascii_case(v, "true")
         match (key, value) {
             ("core.repositoryformatversion", _) => {},

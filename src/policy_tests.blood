@@ -1,0 +1,72 @@
+namespace sap
+
+priv fn attributes_agree(mut t: std.Tape) -> bool {
+    let paths = ["a", "dir/λ", "long path with\ntabs\tand spaces"]
+    let values = ["auto", "set", "unset"]
+    let path = paths[t.pick(paths.len())]
+    let text = values[t.pick(values.len())]
+    let lf = "$path\0eol\0lf\0"
+    let explicit = "$path\0text\0$text\0"
+    let first = t.pick(2) == 0
+    let data = if first { "$explicit$lf" } else { "$lf$explicit" }
+    let extra = ["eol\0crlf", "crlf\0set", "ident\0set", "working-tree-encoding\0UTF-16"]
+    data.push("other\0${extra[t.pick(extra.len())]}\0")
+    t.show("attributes", data)
+    let policy = conversions(data) ?? return false
+    if policy.checkout.len() != 1 || !policy.checkout.contains("other") { return false }
+    let ok = match (text, policy.text.get_cloned_str(path)) {
+        ("auto", .Some(.Auto)) | ("set", .Some(.Normalize)) | ("unset", .Some(.Raw)) => true,
+        _ => false,
+    }
+    let bad = ["$path", "$path\0", "$path\0text\0", "$path\0text\0auto", "$path\0filter\0lfs\0"]
+    data.push(bad[t.pick(bad.len())])
+    ok && (try conversions(data)).is_err()
+}
+
+test "explicit text settings override LF without affecting other paths" {
+    verify.property(name: "attributes") { mut t => attributes_agree(mut t) }
+}
+
+@tag("fuzz")
+test "attribute triples reject filters and truncated responses" (seed: u64, mut t: std.Tape) {
+    assert attributes_agree(mut t)
+}
+
+priv fn config_agrees(mut t: std.Tape) -> bool {
+    let commands = ["", "cmd", "command with spaces and λ", "cmd\nother"]
+    let command = commands[t.pick(commands.len())]
+    let event = t.pick(2) == 0
+    let enabled = t.pick(2) == 0
+    let links = t.pick(2) == 0
+    let data = "core.eol\nlf\0core.autocrlf\nFALSE\0"
+    if event { data.push("hook.sap-prewarm.event\nreference-transaction\0") }
+    data.push("hook.sap-prewarm.enabled\nfalse\0hook.sap-prewarm.enabled\n$enabled\0")
+    data.push("hook.sap-prewarm.command\nold\0hook.sap-prewarm.command\n$command\0")
+    data.push("core.symlinks\n$links\0")
+    t.show("config", data)
+    let result = check_config(data) ?? return false
+    let configured = event && !command.is_empty() && !command.contains("\n")
+    let ok = match result {
+        .Disabled => !enabled || !links,
+        .Available => enabled && links && !configured,
+        .Configured(cmd) => enabled && links && configured && cmd == command,
+    }
+    let bad = ["core.eol\ncrlf\0", "core.autocrlf\nfalse\ntrue\0", "core.sparsecheckout\0",
+               "hook.other.event\npost-checkout\0", "core.eol\nlf", "\0"]
+    data.push(bad[t.pick(bad.len())])
+    ok && (try check_config(data)).is_err()
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn check_config_budget(data: str) -> Warming fails { Problem } { check_config(data)? }
+
+test "prewarming requires a matching event, single-line command and enabled settings" {
+    assert check_config_budget("core.autocrlf\nfalse\0core.eol\nnative\0")? is .Available
+    assert (try check_config("core.eol\nlf")).is_err()
+    verify.property(name: "config") { mut t => config_agrees(mut t) }
+}
+
+@tag("fuzz")
+test "checkout config honors last values and rejects malformed records" (seed: u64, mut t: std.Tape) {
+    assert config_agrees(mut t)
+}
