@@ -23,8 +23,9 @@ priv fn safe_path(path: str) -> bool {
     let bytes: [u8] = path
     let start = 0u64
     loop {
-        // A slash is always a UTF-8 boundary. Keep empty components visible.
-        let stop = std.bytes.find_byte(bytes, start, bytes.len(), '/')
+        // A length-prefixed index path must also be a single C path.
+        let stop = std.bytes.find_byte2(bytes, start, bytes.len(), '/', 0)
+        if stop < bytes.len() && bytes[stop] == 0 { return false }
         let part = path[start..stop]
         if part.is_empty() || part == "." || part == ".." || std.text.eq_ignore_ascii_case(part, ".git") {
             return false

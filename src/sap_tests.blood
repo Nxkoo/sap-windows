@@ -257,11 +257,12 @@ test "path check rejects traversal at every component" (seed: u64) {
     assert check_path_budget("$prefix/..notes")
     assert check_path_budget("nested/long-component-spanning-more-than-24-bytes/λ")
     assert !check_path_budget("nested/long-component-spanning-more-than-24-bytes/.GiT")
+    assert !check_path_budget("nested/a\0b")
 }
 
 @tag("fuzz")
 test "path scanning agrees with checking each split component" (seed: u64, mut t: std.Tape) {
-    let parts = ["", ".", "..", ".Git", ".gIT", ".gitignore", ".git ", "git", "a\\b", "λ", "文", "a\nb", "a/b"]
+    let parts = ["", ".", "..", ".Git", ".gIT", ".gitignore", ".git ", "git", "a\\b", "λ", "文", "a\nb", "a/b", "a\0b"]
     let path = ""
     let count = t.pick(16) + 1
     for i in 0..count {
@@ -270,7 +271,7 @@ test "path scanning agrees with checking each split component" (seed: u64, mut t
     }
     let valid = true
     for part in path.split_views("/") {
-        if part.is_empty() || part == "." || part == ".." || std.text.eq_ignore_ascii_case(part, ".git") {
+        if part.is_empty() || part == "." || part == ".." || part.contains("\0") || std.text.eq_ignore_ascii_case(part, ".git") {
             valid = false
         }
     }
