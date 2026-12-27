@@ -167,7 +167,7 @@ priv fn check_leaf(dst: std.os.DirFd, dir: IncludedDir, root: str)
     }
 }
 
-priv fn copy_children(repo: Repo, stage: Stage, path: str, depth: u64, device: u64, mask: u16)
+priv fn copy_children(repo: Repo, stage: Stage, path: str, depth: u64, device: u64, bulk_mode: Option<u16>)
     -> IncludedDir needs { std.os.Libc, std.sys.FsSys, Darwin } fails { Problem, std.os.Errno } {
     let src = open_dir("${repo.root}/$path")?
     defer src.close_quiet()
@@ -196,7 +196,8 @@ priv fn copy_children(repo: Repo, stage: Stage, path: str, depth: u64, device: u
         let parent = open_dir("${stage.tree}/${std.path.parent_view(path) ?? ""}")?
         defer parent.close_quiet()
         let leaf = std.path.file_name(path) ?? ""
-        if std.sys.stat_flags(info) == 0 && clone_leaf(src, parent, leaf, dir, mask, repo.root)? {
+        if bulk_mode is .Some(mask) && std.sys.stat_flags(info) == 0
+            && clone_leaf(src, parent, leaf, dir, mask, repo.root)? {
             dir.bulk = true
         } else {
             parent.mkdir_at_bytes(leaf, (meta.mode & 0o777).to_u32())?
@@ -261,7 +262,7 @@ priv fn include_dirs(repo: Repo, stage: Stage, dirs: Vec<str>, dest: str, watche
     needs { Checkout } fails { Problem, std.sys.IoError, Cancelled } {
     include_roots(repo, stage, dirs, dest)?
     let tree = std.sys.Fs.stat(stage.tree)?
-    let mask = if enabled("SAP_NO_BULK") { 0u16 } else { tree.mode & 0o777 }
+    let bulk_mode: Option<u16> = if enabled("SAP_NO_BULK") { .None } else { .Some(tree.mode & 0o777) }
     let level = dirs.clone()
     let depth: u64 = 0
     let copied: Vec<IncludedDir> = []
@@ -270,7 +271,7 @@ priv fn include_dirs(repo: Repo, stage: Stage, dirs: Vec<str>, dest: str, watche
     while !level.is_empty() {
         check_signal(watcher)?
         let results: Vec<Result<IncludedDir, Problem>> = std.tasks.par_map_dynamic(level.view_of(), 1) { path =>
-            try { .Ok(copy_children(repo, stage, path, depth, tree.dev, mask)?) } catch {
+            try { .Ok(copy_children(repo, stage, path, depth, tree.dev, bulk_mode)?) } catch {
                 std.os.Errno { code } => .Err(Problem { why: "cannot clone $path (errno $code)" }),
                 Problem { why } => .Err(Problem { why }),
             }

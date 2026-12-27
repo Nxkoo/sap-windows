@@ -44,7 +44,7 @@ priv fn directories(entries: Vec<Entry>, policy: Policy) -> Vec<Directory> {
     for i in 0..entries.len() {
         let path: view str = entries[i].path
         let base = std.path.file_name_view(path) ?? ""
-        if entries[i].mode == 0 || std.text.eq_ignore_ascii_case(base, ".gitattributes")
+        if entries[i].kind is .Symlink || std.text.eq_ignore_ascii_case(base, ".gitattributes")
             || policy.checkout.contains(path) { continue }
         let dir = std.path.parent_view(path) ?? ""
         if by_path.lookup(dir) is .Some(id) {

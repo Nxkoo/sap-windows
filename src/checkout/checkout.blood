@@ -122,7 +122,7 @@ priv fn batch(donor: str, width: u64, stage: Stage, entries: Vec<Entry>, index: 
         let id = ids[i].id
         let path: view str = entries[id].path
         let dest = "${stage.tree}/$path"
-        let mode = entries[id].mode & mask
+        let .Regular(bits) = entries[id].kind else { fail Problem { why: "unexpected symlink in clone plan" } }
         if ids[i].method is .PerFile {
             let start = if profile { std.perf.now_ns() } else { 0 }
             let copied = clone_file("$donor/$path", dest)?
@@ -130,7 +130,7 @@ priv fn batch(donor: str, width: u64, stage: Stage, entries: Vec<Entry>, index: 
             if !copied { continue }
         }
         let oid = object_id(entries[id], index, width)
-        if verify_clone(ids[i], dest, oid, mode, mut buffer)? is .Some(file) {
+        if verify_clone(ids[i], dest, oid, bits & mask, mut buffer)? is .Some(file) {
             kept.push(file)
         }
     }

@@ -3,9 +3,12 @@ namespace sap
 // Only parse a brand new v2 index from `read-tree`. The source's real index
 // is never opened. Git owns paths, modes, object IDs, extensions and sorting.
 // Format: https://git-scm.com/docs/gitformat-index
+@derive(Copy)
+priv enum EntryKind { Regular(u16), Symlink }
+
 priv struct Entry {
     path: str,
-    mode: u16,
+    kind: EntryKind,
     offset: u64,
 }
 
@@ -56,13 +59,13 @@ priv fn inventory(data: [u8], hash_len: u64) -> Vec<Entry> fails { Problem } {
             std.Malformed { .. } => fail Problem { why: "non-UTF-8 path" },
         }
         if !safe_path(path) { fail Problem { why: "invalid tracked path" } }
-        let mode: u16 = match std.bytes.load_u32_be(data, offset + 24) {
-            0o100644 => 0o666,
-            0o100755 => 0o777,
-            0o120000 => 0,
+        let kind: EntryKind = match std.bytes.load_u32_be(data, offset + 24) {
+            0o100644 => .Regular(0o666),
+            0o100755 => .Regular(0o777),
+            0o120000 => .Symlink,
             _ => fail Problem { why: "submodule or unsupported file type" },
         }
-        entries.push(Entry { path, mode, offset })
+        entries.push(Entry { path, kind, offset })
         // The name and its terminating NUL pad the entry to eight bytes.
         offset += ((stop - offset) / 8 + 1) * 8
         if offset > end { fail Problem { why: "truncated index padding" } }

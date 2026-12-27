@@ -53,7 +53,10 @@ priv fn stamp_range(stage: Stage, entries: Vec<Entry>, start: u64, end: u64) -> 
                 dirs += 1
             }
         }
-        let kind: std.sys.FileKind = if entries[n].mode == 0 { .Symlink } else { .File }
+        let kind: std.sys.FileKind = match entries[n].kind {
+            .Regular(_) => .File,
+            .Symlink => .Symlink,
+        }
         let _ = stamp("${stage.tree}/$path", kind, mut data)?
     }
     StampRange { data: data.into_vec(), children, dirs }

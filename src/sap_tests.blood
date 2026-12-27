@@ -91,14 +91,14 @@ test "include detects file edits and directory additions after copying" {
         std.sys.Fs.make_dir_all("$root/cache")?
         std.sys.Fs.make_dir_all("${stage.tree}/cache")?
         std.sys.write_text("$root/cache/data", "before")?
-        let dir = copy_children(repo, stage, "cache", 0, device, 0)?
+        let dir = copy_children(repo, stage, "cache", 0, device, .None)?
         recheck_dir(repo, stage, dir)?
         std.sys.write_text("$root/cache/data", "after")?
         let edited: Option<()> = try recheck_dir(repo, stage, dir)
         assert edited.is_none()
         assert std.sys.Fs.read_text("${stage.tree}/cache/data")? == "before"
         std.sys.Fs.remove("${stage.tree}/cache/data")?
-        let again = copy_children(repo, stage, "cache", 0, device, 0)?
+        let again = copy_children(repo, stage, "cache", 0, device, .None)?
         std.sys.write_text("$root/cache/extra", "added")?
         let added: Option<()> = try recheck_dir(repo, stage, again)
         assert added.is_none()
@@ -141,7 +141,7 @@ test "a batched include checks both the private copy and the original files" {
         std.sys.Fs.make_dir_all("${stage.tree}/cache")?
         let tree = std.sys.Fs.stat(stage.tree)?
         for i in 0..4 { std.sys.write_text("$src/data-$i", "data")? }
-        let dir = copy_children(repo, stage, "cache/out", 1, tree.dev, tree.mode & 0o777)?
+        let dir = copy_children(repo, stage, "cache/out", 1, tree.dev, .Some(tree.mode & 0o777))?
         assert dir.bulk
         recheck_dir(repo, stage, dir)?
         std.sys.Fs.rename("$dst/data-1", "$dst/other")?
@@ -193,7 +193,11 @@ test "v2 index keeps embedded tabs and newlines" {
     assert tree.len() == 1
     assert tree[0].path == "a/λ\tc\nd"
     assert std.enc.hex_str(object_id(tree[0], data, 20)) == "0000000000000000000000000000000000000000"
-    assert tree[0].mode == 0o777
+    assert tree[0].kind is .Regular(0o777)
+    std.bytes.store_u32_be_slice(mut data, 36, 0o120000)
+    let links = inventory(data, 20)?
+    assert links[0].kind is .Symlink
+    assert directories(links, conversions("")?)[0].total == 0
     assert (try inventory(data[0..98], 20)).is_err()
     data[74] = 0xff
     assert (try inventory(data, 20)).is_err()
@@ -519,7 +523,7 @@ test "a directory clone checks the same filenames before and after copying" {
         for id in ids {
             let name = "$stem-$id"
             std.sys.write_text("$src/$name", "data")?
-            entries.push(Entry { path: "source/$name", mode: 0o666, offset: 0 })
+            entries.push(Entry { path: "source/$name", kind: .Regular(0o666), offset: 0 })
         }
         std.sys.write_text("$src/untracked", "private")?
         let dirs: Vec<Directory> = [Directory { path: "source", files: ids.clone() }]
