@@ -1,13 +1,17 @@
 namespace sap
 
 // Blood already binds fclonefileat and renamex_np in std.sys.FsSys.
-// A slice supplies the two middle arguments of flistxattr (pointer, size_t).
+// A slice supplies the two middle arguments of (f)listxattr (pointer, size_t).
 priv shareable extern service Darwin {
     fn attributes(fd: i32, mut names: [u8], options: i32) -> i64
         fails { std.os.Errno } = "flistxattr";
+    fn path_attributes(path: std.ffi.CStr, mut names: [u8], options: i32) -> i64
+        fails { std.os.Errno } = "listxattr";
 }
 
 priv const O_NOFOLLOW_ANY: i32 = 0x20000000
+priv const XATTR_NOFOLLOW: i32 = 0x0001
+priv const XATTR_NOFOLLOW_ANY: i32 = 0x0040
 priv const CLONE_NOOWNERCOPY: u32 = 2
 priv const RENAME_EXCL: u32 = 4
 priv const RENAME_NOFOLLOW_ANY: u32 = 16
@@ -22,14 +26,29 @@ priv fn clone_fd(fd: i32, to: str) needs { std.sys.FsSys } fails { std.os.Errno 
     let _ = std.sys.FsSys.fclonefileat(fd, std.os.AT_FDCWD, to, CLONE_NOOWNERCOPY)?
 }
 
-// Only system provenance is expected on ordinary developer files. Let Git
-// recreate anything carrying Finder tags, a resource fork, quarantine, etc.
-priv fn plain(fd: i32) -> bool needs { Darwin } {
-    let names: [u8; 256] = [0; 256]
-    let n = Darwin.attributes(fd, mut names, 0) ?? -1
+// Only system provenance is expected on ordinary developer files.
+priv fn plain_names(names: [u8], n: i64) -> bool {
     if n == 0 { return true }
     let provenance = "com.apple.provenance\0"
     n == provenance.len().to_i64() && std.bytes.eq(names[..provenance.len()], provenance)
+}
+
+priv fn plain(fd: i32) -> bool needs { Darwin } {
+    let names: [u8; 256] = [0; 256]
+    let n = Darwin.attributes(fd, mut names, 0) ?? -1
+    plain_names(names, n)
+}
+
+// A directory clone needs no file handles. Refuse symlinks in ancestors
+// and inspect the last component itself. Callers can retry by descriptor
+// when the full path is too long or the system rejects these flags.
+priv fn plain_path(path: str) -> bool needs { Darwin } {
+    provide { std.mem.Arena } {
+        let .Ok(name) = try std.ffi.CStr.from_str(path) else { return false }
+        let names: [u8; 256] = [0; 256]
+        let n = Darwin.path_attributes(name, mut names, XATTR_NOFOLLOW | XATTR_NOFOLLOW_ANY) ?? -1
+        plain_names(names, n)
+    }
 }
 
 // Open once, then inspect and clone that exact descriptor. A donor replaced

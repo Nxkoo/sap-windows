@@ -43,6 +43,76 @@ test "include clones just the requested ignored directories from the worktree ro
     }
 }
 
+test "include batches flat build directories and separates hard-linked outputs" {
+    provide { std.sys.Host, std.os.Libc, Darwin } {
+        let tmp = std.r#test.TempDir.with_prefix("sap-include-build-")?
+        defer tmp.close()?
+        let r = seed(tmp.path())?
+        let build = "cache/debug/build"
+        let src = "${r.dir}/$build"
+        std.sys.Fs.make_dir_all(src)?
+        std.os.link("${r.dir}/keep", "$src/data")?
+        std.os.link("$src/data", "$src/also")?
+        script("$src/tool", "exit 0")?
+        put("$src/space λ\n", "fingerprint")?
+        let log = r.native(["-d", "../wt", "--include", "cache"])?
+        assert log.contains("included 4 files in 3 directories (4 in directory clones)")
+        let dst = tmp.join("wt/$build")?
+        for name in ["data", "also", "tool", "space λ\n"] {
+            let original = std.sys.Fs.stat("$src/$name")?
+            let copy = std.sys.Fs.stat("$dst/$name")?
+            assert copy.nlink == 1 && copy.file_id() != original.file_id()
+            assert copy.mode == original.mode && copy.modified == original.modified
+            assert text("$src/$name")? == text("$dst/$name")?
+        }
+        assert allocation("$dst/data")?.clone_id == allocation("$src/data")?.clone_id
+        assert allocation("$dst/data")?.bytes == 0
+        let fd = std.sys.Fs.open("$dst/data", .ReadWrite)?
+        defer std.sys.Fs.close(move fd)?
+        std.sys.Fs.write_at(fd, 0, "edit")?
+        assert text("$src/data")? == text("$dst/also")?
+        assert text("$src/data")? != text("$dst/data")?
+
+        r.env.insert("SAP_NO_BULK", "1")
+        let single = r.native(["-d", "../single", "--include", "cache"])?
+        assert single.contains("included 4 files in 3 directories (0 in directory clones)")
+        assert text(tmp.join("single/$build/data")?)? == text("$src/data")?
+    }
+}
+
+test "include batches around mixed directories and respects metadata and umask" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("sap-include-mixed-")?
+        defer tmp.close()?
+        let r = seed(tmp.path())?
+        let src = "${r.dir}/cache"
+        for name in ["plain", "mixed", "tagged"] {
+            std.sys.Fs.make_dir_all("$src/$name")?
+            for i in 0..5 { put("$src/$name/$i", "$i")? }
+        }
+        std.sys.Fs.symlink("../plain/2", "$src/mixed/link")?
+        tag(r, "$src/tagged")?
+        let log = r.native(["-d", "../mixed", "--include", "cache"])?
+        assert log.contains("included 15 files in 4 directories (5 in directory clones)")
+        let dst = tmp.join("mixed/cache")?
+        assert text("$dst/mixed/link")? == "2"
+        assert untagged(r, "$dst/tagged")? && text("$dst/tagged/0")? == "0"
+        chmod("$src/plain", 0o755)?
+        let cmd = r.command("/bin/sh", ["-c", "umask 077 && exec git sap new -d ../private --include cache"])
+        assert execute(cmd)?.stderr.contains("included 15 files in 4 directories (0 in directory clones)")
+        assert std.sys.Fs.stat(tmp.join("private/cache/plain")?)?.mode & 0o777 == 0o700
+        put("$src/plain/.Git", "gitdir: nested")?
+        assert refused_include(r)?.contains(".Git")
+        std.sys.Fs.remove("$src/plain/.Git")?
+        fifo(r, "$src/plain/3")?
+        assert refused_include(r)?.contains("special file")
+        std.sys.Fs.remove("$src/plain/3")?
+        put("$src/plain/3", "3")?
+        tag(r, "$src/plain/3")?
+        assert refused_include(r)?.contains("extended attributes")
+    }
+}
+
 test "include clones from the current worktree even when no tracked file matches the remote tip" {
     provide { std.sys.Host, std.os.Libc, Darwin } {
         let tmp = std.r#test.TempDir.with_prefix("sap-include-remote-")?

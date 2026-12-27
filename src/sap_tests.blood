@@ -91,17 +91,50 @@ test "include detects file edits and directory additions after copying" {
         std.sys.Fs.make_dir_all("$root/cache")?
         std.sys.Fs.make_dir_all("${stage.tree}/cache")?
         std.sys.write_text("$root/cache/data", "before")?
-        let dir = copy_children(repo, stage, "cache", 0, device)?
+        let dir = copy_children(repo, stage, "cache", 0, device, 0)?
         recheck_dir(repo, stage, dir)?
         std.sys.write_text("$root/cache/data", "after")?
         let edited: Option<()> = try recheck_dir(repo, stage, dir)
         assert edited.is_none()
         assert std.sys.Fs.read_text("${stage.tree}/cache/data")? == "before"
         std.sys.Fs.remove("${stage.tree}/cache/data")?
-        let again = copy_children(repo, stage, "cache", 0, device)?
+        let again = copy_children(repo, stage, "cache", 0, device, 0)?
         std.sys.write_text("$root/cache/extra", "added")?
         let added: Option<()> = try recheck_dir(repo, stage, again)
         assert added.is_none()
+    }
+}
+
+test "a batched include checks both the private copy and the original files" {
+    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, Darwin } {
+        let tmp = std.r#test.TempDir.with_prefix("sap-include-leaf-")?
+        defer tmp.close()?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let repo = Repo { root: root.clone(), admin: "", common: "", commit: "", hook: "" }
+        let stage = stage_at(repo, "$root/stage")
+        let src = "$root/cache/out"
+        let dst = "${stage.tree}/cache/out"
+        std.sys.Fs.make_dir_all(src)?
+        std.sys.Fs.make_dir_all("${stage.tree}/cache")?
+        let tree = std.sys.Fs.stat(stage.tree)?
+        for i in 0..4 { std.sys.write_text("$src/data-$i", "data")? }
+        let dir = copy_children(repo, stage, "cache/out", 1, tree.dev, tree.mode & 0o777)?
+        assert dir.bulk
+        recheck_dir(repo, stage, dir)?
+        std.sys.Fs.rename("$dst/data-1", "$dst/other")?
+        let renamed = open_dir(dst)?
+        defer renamed.close_quiet()
+        let names: Option<()> = try check_leaf(renamed, dir, stage.tree)
+        assert names.is_none()
+        std.sys.Fs.rename("$dst/other", "$dst/data-1")?
+        std.sys.write_text("$dst/data-0", "longer")?
+        let changed = open_dir(dst)?
+        defer changed.close_quiet()
+        let metadata: Option<()> = try check_leaf(changed, dir, stage.tree)
+        assert metadata.is_none()
+        std.sys.write_text("$src/data-2", "edit in source")?
+        let source: Option<()> = try recheck_dir(repo, stage, dir)
+        assert source.is_none()
     }
 }
 

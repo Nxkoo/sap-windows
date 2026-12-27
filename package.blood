@@ -5,7 +5,7 @@ Package {
     entry: "sap.main"
     caps: [.Env, .Fs, .Process, .Stdio, .Scheduler]
     ffi: Ffi {
-        symbols: ["flistxattr"]
+        symbols: ["flistxattr", "listxattr"]
     }
     test_deps: [Dep { name: "verify", source: .Blood }]
 }
