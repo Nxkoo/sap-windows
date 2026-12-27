@@ -2,11 +2,10 @@ namespace sap
 
 priv fn first_unignored(cmd: std.sys.Command, input: str, dirs: Vec<str>) -> Option<str>
     needs { std.sys.Process } fails { Problem, std.sys.IoError } {
-    let matches = feed(cmd, input) catch {
-        // check-ignore exits nonzero without a diagnostic when nothing matches.
-        Problem { why } if why.is_empty() => return .Some(dirs[0].clone()),
-        _ => ?,
-    }
+    let result = feed_status(cmd, input)?
+    // Only check-ignore's documented no-match status is an ordinary miss.
+    if result.status is .Code { code: 1 } { return .Some(dirs[0].clone()) }
+    let matches = git_stdout(move result)?
     let ignored = matches.split_views("\0")
     for path in dirs {
         if !ignored.contains(path) { return .Some(path.clone()) }

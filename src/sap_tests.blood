@@ -308,6 +308,25 @@ test "capture rejects malformed Git output but keeps readable diagnostics" {
     }
 }
 
+test "check-ignore distinguishes no match from a silent Git failure" {
+    provide { std.sys.Host } {
+        let cmd = std.sys.command("/bin/sh")
+        cmd.args = ["-c", "exit 1"]
+        assert first_unignored(cmd, "", ["cache"])? == .Some("cache")
+        let ordinary: Option<str> = try feed(cmd, "")
+        assert ordinary.is_none()
+        cmd.args = ["-c", "exit 128"]
+        let failed = try {
+            let _ = first_unignored(cmd, "", ["cache"])?
+            false
+        } catch {
+            Problem { why } => why == "Git exited with status 128",
+            _ => ?,
+        }
+        assert failed
+    }
+}
+
 test "a closed input pipe propagates the write error and leaves later children usable" {
     provide { std.sys.Host } {
         // More than a pipe can hold, even if the parent writes first.

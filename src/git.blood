@@ -71,16 +71,30 @@ priv fn capture(cmd: std.sys.Command, reject_warnings: bool = false) -> str
 
 // IoChild drains both output pipes while feeding stdin. check-attr and
 // checkout-index take NUL-delimited paths, including embedded newlines.
-priv fn feed(cmd: std.sys.Command, input: [u8]) -> str
-    needs { std.sys.Process } fails { std.sys.IoError, Problem } {
+priv fn feed_status(cmd: std.sys.Command, input: [u8]) -> std.sys.Output
+    needs { std.sys.Process } fails { std.sys.IoError } {
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
     {
         errdefer child.abort()
         child.write_all(input)?
     }
-    let result = child.close()?
-    if exit_code(result.status) != 0 { fail Problem { why: result.stderr.trim() } }
-    result.stdout
+    child.close()?
+}
+
+priv fn git_stdout(move result: std.sys.Output) -> str fails { Problem } {
+    if result.status is .Code { code: 0 } { return move result.stdout }
+    let why = result.stderr.trim()
+    if !why.is_empty() { fail Problem { why } }
+    fail Problem { why: match result.status {
+        .Code { code } => "Git exited with status $code",
+        .Signal { number } => "Git terminated by signal $number",
+        .Unknown => "unknown Git exit status",
+    } }
+}
+
+priv fn feed(cmd: std.sys.Command, input: [u8]) -> str
+    needs { std.sys.Process } fails { std.sys.IoError, Problem } {
+    git_stdout(feed_status(cmd, input)?)?
 }
 
 priv struct Repo {
