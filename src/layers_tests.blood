@@ -1,0 +1,19 @@
+namespace sap
+
+test "pool records distinguish empty files from missing, unsafe and unreadable inputs" {
+    provide { std.sys.MemFs } {
+        make_private("/pool")?
+        assert record_matches("/pool/owner", POOL_MARKER)
+        assert small_text("/pool/watch").is_none()
+        std.sys.write_text("/pool/watch", "")?
+        assert small_text("/pool/watch") is .Some("")
+        std.sys.Fs.symlink("owner", "/pool/link")?
+        assert small_text("/pool/link").is_none()
+        std.sys.Fs.write("/pool/watch", [0xff])?
+        assert small_text("/pool/watch").is_none()
+        std.sys.write_text("/pool/watch", std.text.repeat("x", 8192))?
+        assert small_text("/pool/watch") is .Some(text) && text.len() == 8192
+        std.sys.write_text("/pool/watch", std.text.repeat("x", 8193))?
+        assert small_text("/pool/watch").is_none()
+    }
+}

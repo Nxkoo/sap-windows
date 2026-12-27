@@ -42,7 +42,7 @@ priv struct Watch { ref: str, slots: u64 }
 priv fn active_watch(root: str, settings: Warming) -> Option<Watch> needs { std.sys.Fs, std.os.Libc } {
     let .Configured(command) = settings else { return .None }
     if !owned_dir(root) { return .None }
-    let watch = small_text("$root/watch")
+    let watch = small_text("$root/watch")?
     let fields = watch.split_views("\n")
     let slots = match fields.len() {
         2 => 1u64,
@@ -67,7 +67,7 @@ priv fn hook_entries(local: bool) -> str needs { std.sys.Process } fails { Probl
     args.push("--get-regexp")
     args.push(if local { "^hook\\.sap-prewarm\\.(command|event)$" } else { "^hook\\.sap-prewarm\\." })
     let result = output(git(move args))?
-    if exit_code(result.status) == 1 { return "" }
+    if result.status is .Code { code: 1 } { return "" }
     if exit_code(result.status) != 0 { fail Problem { why: "cannot read hook configuration" } }
     result.stdout.into_str() catch {
         std.Malformed { .. } => fail Problem { why: "invalid hook configuration" },
@@ -102,10 +102,12 @@ priv fn check_hooks(repo: Repo, hook: HookCheck) -> HookCheck
     needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     let .Probe(command) = hook else { return .Normal }
     let before = std.sys.Fs.stat("${repo.common}/config") ?? return .Normal
-    let (hooks, config) = all {
-        capture(git(["hook", "list", "-z", "reference-transaction"]), true) ?? "",
-        hook_entries(false) ?? "",
-    }
+    let (hooks, config) = try {
+        all {
+            capture(git(["hook", "list", "-z", "reference-transaction"]), true)?,
+            hook_entries(false)?,
+        }
+    } catch { _ => return .Normal }
     if hooks == "sap-prewarm\0" && config == hook_records(command) {
         .Verified(before)
     } else { .Normal }
@@ -166,7 +168,7 @@ priv fn activate(root: str, ref: str, slots: u64, watcher: std.sys.SignalWatcher
     if slots > 1 { record.push("\n$slots") }
     let entries = hook_entries(false)?
     if !entries.is_empty() {
-        if entries != hook_records(command) || hook_entries(true)? != entries || small_text("$root/watch") != record {
+        if entries != hook_records(command) || hook_entries(true)? != entries || !record_matches("$root/watch", record) {
             fail Problem { why: "hook.sap-prewarm is already configured. Run git sap cool before changing branches or slots." }
         }
         maintain(root, ref, watcher)?
@@ -183,7 +185,7 @@ priv fn activate(root: str, ref: str, slots: u64, watcher: std.sys.SignalWatcher
     // A later slot can fail after an earlier one was published. Remove only
     // unused Sap-owned spares from this activation, before undoing the hook.
     errdefer {
-        if owned_dir(root) && small_text("$root/watch") == record {
+        if owned_dir(root) && record_matches("$root/watch", record) {
             let _: Option<()> = try prune(root, .None)
         }
     }

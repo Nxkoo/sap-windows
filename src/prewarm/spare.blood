@@ -100,7 +100,7 @@ priv fn seal(repo: Repo, stage: Stage, prepared: Prepared)
 
 priv fn validate_spare(repo: Repo, stage: Stage, mask: u16) -> Counts
     needs { std.sys.Fs, std.sys.Process, std.os.Libc, std.tasks.Tasks } fails { Problem, std.sys.IoError } {
-    let info = small_text("${stage.dir}/ready")
+    let .Some(info) = small_text("${stage.dir}/ready") else { fail Problem { why: "invalid spare record" } }
     let fields = info.split_views(" ")
     // Both Git children use this directory as their working directory.
     let root = std.sys.Fs.lstat(stage.tree)?
@@ -112,9 +112,9 @@ priv fn validate_spare(repo: Repo, stage: Stage, mask: u16) -> Counts
     if fingerprint(index) != fields[4] { fail Problem { why: "changed spare index" } }
     let entries = inventory(index, repo.commit.len() / 2)?
     let counts = Counts {
-        shared: std.num.parse_u64(fields[1]) ?? 0,
-        total: std.num.parse_u64(fields[2]) ?? 0,
-        bulk: std.num.parse_u64(fields[3]) ?? 0,
+        shared: std.num.parse_u64(fields[1]) ?? fail Problem { why: "invalid spare count" },
+        total: std.num.parse_u64(fields[2]) ?? fail Problem { why: "invalid spare count" },
+        bulk: std.num.parse_u64(fields[3]) ?? fail Problem { why: "invalid spare count" },
     }
     if counts.total != entries.len() || counts.shared == 0 || counts.shared > counts.total || counts.bulk > counts.total {
         fail Problem { why: "changed spare contents" }
