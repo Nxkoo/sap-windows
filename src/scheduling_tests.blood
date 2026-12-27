@@ -1,0 +1,57 @@
+namespace sap
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn check_slot_budget(name: str, digits: str) -> (Option<u64>, Option<u64>) {
+    (slot_index(name), slot_count(digits))
+}
+
+priv fn slots_agree(mut t: std.Tape) -> bool {
+    let n = t.draw<u64>()
+    t.show("number", n)
+    let (index, count) = check_slot_budget("slot-$n", "$n")
+    let bad = ["0$n", "+$n", "-$n", "$n ", "$n.1", "λ$n", "18446744073709551616"]
+    let digits = bad[t.pick(bad.len())]
+    let (bad_index, bad_count) = check_slot_budget("slot-$digits", digits)
+    index == (if n < std.u64.MAX { .Some(n) } else { .None })
+        && count == (if n > 0 { .Some(n) } else { .None })
+        && bad_index.is_none() && bad_count.is_none()
+}
+
+test "slot names and counts accept only canonical decimals in range" {
+    verify.property(name: "slots") { mut t => slots_agree(mut t) }
+}
+
+@tag("fuzz")
+test "slot parsers agree at unsigned boundaries" (seed: u64, mut t: std.Tape) {
+    assert slots_agree(mut t)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn check_job_budget(claim: u64, files: u64, workers: u64) -> u64 {
+    job_index(claim, files, workers)
+}
+
+// Count each earlier worker's turns in the round robin, without allocating
+// a file list. This works even for jobs near the largest possible u64.
+priv fn schedule_agrees(mut t: std.Tape) -> bool {
+    let files = t.uint_span(1, std.u64.MAX)
+    let workers = t.uint_span(1, std.num.min(files, 64))
+    let claim = t.uint_span(0, files - 1)
+    t.show("files", files)
+    t.show("workers", workers)
+    t.show("claim", claim)
+    let expected = claim / workers
+    for i in 0..(claim % workers) {
+        expected += 1 + (files - 1 - i) / workers
+    }
+    check_job_budget(claim, files, workers) == expected
+}
+
+test "worker claims agree with counting earlier sections" {
+    verify.property(name: "jobs") { mut t => schedule_agrees(mut t) }
+}
+
+@tag("fuzz")
+test "worker claims span large uneven sections" (seed: u64, mut t: std.Tape) {
+    assert schedule_agrees(mut t)
+}

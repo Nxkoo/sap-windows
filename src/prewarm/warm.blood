@@ -30,8 +30,9 @@ priv fn branch_tip(ref: str) -> Option<str> needs { std.sys.Process } fails { Pr
 }
 
 priv fn slot_count(text: str) -> Option<u64> {
-    let n = std.num.parse_u64(text) ?? return .None
-    if n > 0 && text == "$n" { .Some(n) } else { .None }
+    // parse_u64 accepts a leading '+' and leading zeroes; pool records don't.
+    if text.starts_with("+") || text.starts_with("0") { return .None }
+    .Some(std.num.parse_u64(text) ?? return .None)
 }
 
 @derive(std.Eq)

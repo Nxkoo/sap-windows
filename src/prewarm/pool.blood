@@ -31,9 +31,10 @@ priv fn available(slot: str, commit: str) -> bool needs { std.sys.Fs, std.os.Lib
 
 // Only recognize names the zero-based preparation loop can publish.
 priv fn slot_index(name: str) -> Option<u64> {
-    let suffix = name.strip_prefix("slot-") ?? return .None
-    let i = std.num.parse_u64(suffix) ?? return .None
-    if i < std.u64.MAX && suffix == "$i" { .Some(i) } else { .None }
+    if name == "slot-0" { return .Some(0) }
+    if !name.starts_with("slot-") { return .None }
+    let i = slot_count(name["slot-".len()..name.len()])?
+    if i < std.u64.MAX { .Some(i) } else { .None }
 }
 
 priv fn claim_ready(root: str, slots: u64, commit: str, path: str) -> bool
