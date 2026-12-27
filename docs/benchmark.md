@@ -133,7 +133,7 @@ All 84 timed worktrees and nine warm-ups passed the [same checks](../twig-result
 
 ### Avoiding a second read of LF text
 
-Sap used to leave the index’s stat fields empty for every clone subject to LF normalization. That made `git update-index` read those files again. Sap now checks for carriage returns while [hashing the clone](../src/checkout/blob.blood). If the bytes match the commit and there are no carriage returns, LF normalization can’t change the file. Sap fills the stat fields. Git still checks files containing carriage returns and handles other conversions.
+Sap used to leave the index’s stat fields empty for every clone subject to LF normalization. That made `git update-index` read those files again. Sap now checks for carriage returns while [hashing the clone](../src/checkout/blob.blood). If the bytes match the commit and there are no carriage returns, LF normalization can’t change the file. Sap fills the stat fields. In the runs below Git checked every file containing a carriage return. Current builds can also [recognize binary data](development.md#how-sap-creates-a-worktree) under `text=auto`.
 
 We compared release builds before and after this change on the same M1 Pro. Each row gives the median of four warm-cache rounds, alternating which build went first. **Ready** includes `git sap new --detach <path> HEAD` and the first `git status --porcelain --untracked-files=no`. The refresh is part of that time.
 

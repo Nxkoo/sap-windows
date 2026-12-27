@@ -86,7 +86,7 @@ priv fn directories(entries: Vec<Entry>, policy: Policy) -> Vec<Directory> {
 priv enum CloneMethod { PerFile, Directory }
 
 @derive(Copy)
-priv struct Job { id: u64, method: CloneMethod, text: bool }
+priv struct Job { id: u64, method: CloneMethod, text: Text }
 
 priv fn plan(donor: str, stage: Stage, entries: Vec<Entry>, policy: Policy, mask: u16, bulk: bool)
     -> Vec<Job> needs { std.sys.Fs, std.tasks.Tasks, std.os.Libc, Darwin, std.sys.FsSys } fails { Problem } {
@@ -125,7 +125,7 @@ priv fn plan(donor: str, stage: Stage, entries: Vec<Entry>, policy: Policy, mask
     for i in 0..dirs.len() {
         if methods[dirs[i].parent] is .Directory { methods[i] = .Directory }
         for id in dirs[i].files {
-            jobs.push(Job { id, method: methods[i], text: policy.text.contains(entries[id].path) })
+            jobs.push(Job { id, method: methods[i], text: policy.text.lookup(entries[id].path) ?? .Raw })
         }
     }
     jobs

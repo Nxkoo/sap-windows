@@ -160,18 +160,23 @@ test "LF sharing preserves Git conversions and detects edits" {
         let tmp = std.r#test.TempDir.with_prefix("sap-text-")?
         defer tmp.close()?
         let r = seed(tmp.path())?
-        put("${r.dir}/.gitattributes", "* text=auto eol=lf\n*.id ident\n*.win text eol=crlf\n")?
+        put("${r.dir}/.gitattributes", "* text=auto eol=lf\n*.id ident\n*.win text eol=crlf\n*.bin binary\n")?
         put("${r.dir}/lf", std.text.repeat("hello\n", 50000))?
         put("${r.dir}/binary", "\0\r\nsample")?
+        put("${r.dir}/explicit.bin", "abc\r\n")?
         let id = r#"$Id$"#
         put("${r.dir}/source.id", "$id\n")?
         put("${r.dir}/script.win", "echo hello\n")?
         r.commit()?
         put("${r.dir}/file", "two\n")?
         let wt = tmp.join("wt")?
-        let _ = r.native(["-d", "../wt"])?
+        r.env.insert("SAP_PROFILE", "1")
+        let log = r.native(["-d", "../wt"])?
+        assert !log.contains("sap: time refresh ")
         compare(r, wt)?
         assert text("$wt/file")? == "one\n"
+        assert text("$wt/binary")? == "\0\r\nsample"
+        assert text("$wt/explicit.bin")? == "abc\r\n"
         assert text("$wt/script.win")? == "echo hello\r\n"
         assert text("$wt/source.id")?.contains(r#"$Id: "#)
         assert allocation("$wt/lf")?.clone_id == allocation("${r.dir}/lf")?.clone_id
