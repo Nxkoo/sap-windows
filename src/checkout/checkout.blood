@@ -178,13 +178,14 @@ priv fn prepare(repo: Repo, stage: Stage, watcher: std.sys.SignalWatcher, mut ti
     mark(mut timings, "workers")
     let shared = Vec.filled(entries.len(), false)
     let count: u64 = 0
+    let refresh = false
     for result in move results {
         let files = result?
         for file in files {
             shared[file.id] = true
             count += 1
-            if !file.refresh {
-                cache_stat(mut index, entries[file.id].offset, file.stat)
+            if file.refresh || !cache_stat(mut index, entries[file.id].offset, file.stat) {
+                refresh = true
             }
         }
     }
@@ -198,20 +199,19 @@ priv fn prepare(repo: Repo, stage: Stage, watcher: std.sys.SignalWatcher, mut ti
             paths.push_byte(0)
         }
     }
-    if !paths.is_empty() {
-        let _ = feed(staged(stage, ["checkout-index", "-z", "--stdin"]), paths)?
-    }
-    mark(mut timings, "checkout")
-    // A null trailer means "checksum not computed". Only Git's subsequent
-    // rewrite gets installed, after Git confirms it represents this commit.
-    let zero: [u8; 32] = [0; 32]
-    index.copy_from_slice(index.len() - width, zero, 0, width)
-    // This is private intermediate input. Keep the replacement atomic,
-    // leave the durability of the final rewrite to Git.
+    // Record verified clones first. Git can fill in the remaining stat
+    // fields as it writes the files, avoiding another pass over the tree.
+    index_trailer(mut index, width, refresh || !paths.is_empty())
     std.sys.Fs.write_atomic(stage.index, index)?
     mark(mut timings, "write")
-    let _ = capture(staged(stage, ["update-index", "--really-refresh", "--force-write-index"]))?
-    mark(mut timings, "refresh")
+    if !paths.is_empty() {
+        let _ = feed(staged(stage, ["checkout-index", "-u", "-z", "--stdin"]), paths)?
+    }
+    mark(mut timings, "checkout")
+    if refresh {
+        let _ = capture(staged(stage, ["update-index", "--really-refresh", "--force-write-index"]))?
+        mark(mut timings, "refresh")
+    }
     let _ = capture(staged(stage, ["diff-index", "--quiet", "--cached", repo.commit.clone(), "--"]))?
     mark(mut timings, "diff-index")
     let bulk: u64 = 0

@@ -73,10 +73,10 @@ priv fn inventory(data: [u8], hash_len: u64) -> Vec<Entry> fails { Problem } {
 // Cache the stat fields only for a verified, unchanged clone. File type and
 // permissions at offset 24 stay as Git wrote them. Darwin has 64-bit inodes;
 // Git stores the low 32 bits. A size of zero for a large file is reserved.
-priv fn cache_stat(mut index: std.bytes.Bytes, offset: u64, stat: std.sys.CStat) {
+priv fn cache_stat(mut index: std.bytes.Bytes, offset: u64, stat: std.sys.CStat) -> bool {
     let c = std.sys.stat_ctime(stat)
     let m = std.sys.stat_mtime(stat)
-    if c.sec < 0 || m.sec < 0 || c.sec > 0xffffffff || m.sec > 0xffffffff { return }
+    if c.sec < 0 || m.sec < 0 || c.sec > 0xffffffff || m.sec > 0xffffffff { return false }
     index.put_u32_be(offset, c.sec.to_u32())
     index.put_u32_be(offset + 4, c.nsec.to_u32())
     index.put_u32_be(offset + 8, m.sec.to_u32())
@@ -88,4 +88,23 @@ priv fn cache_stat(mut index: std.bytes.Bytes, offset: u64, stat: std.sys.CStat)
     let size = std.sys.stat_size(stat)
     let low = (size & 0xffffffff).to_u32()
     index.put_u32_be(offset + 36, if size > 0 && low == 0 { 0x80000000 } else { low })
+    true
+}
+
+// The v2 trailer covers everything up to the digest, including Git's
+// extensions. Only use a null trailer for an intermediate input to Git.
+priv fn index_trailer(mut index: std.bytes.Bytes, width: u64, git_rewrites: bool) {
+    let end = index.len() - width
+    if git_rewrites {
+        let zero: [u8; 32] = [0; 32]
+        index.copy_from_slice(end, zero, 0, width)
+    } else if width == 20 {
+        let hash = std.crypto.Sha1.new()
+        hash.update(index.view_of()[..end])
+        let id = hash.finish()
+        index.copy_from_slice(end, id, 0, width)
+    } else {
+        let id = std.crypto.sha256(index.view_of()[..end])
+        index.copy_from_slice(end, id, 0, width)
+    }
 }

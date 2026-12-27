@@ -103,6 +103,40 @@ test "linked donors work with a SHA-256 index" {
     }
 }
 
+test "the installed index has a valid checksum before the first status" {
+    provide { std.sys.Host, std.os.Libc } {
+        for format in ["sha1", "sha256"] {
+            let tmp = std.r#test.TempDir.with_prefix("sap-index-checksum-")?
+            defer tmp.close()?
+            let r = seed(tmp.path(), format)?
+            // The seed includes a symlink, so Git writes at least one path.
+            // Without it, all the index entries come from verified clones.
+            for name in ["mixed", "cloned"] {
+                if name == "cloned" {
+                    std.sys.Fs.remove("${r.dir}/link")?
+                    r.commit()?
+                }
+                let _ = r.native(["-d", "../$name"])?
+                let wt = r.at(tmp.join(name)?)
+                let data = std.sys.Fs.read("${r.dir}/.git/worktrees/$name/index")?
+                let end = data.len() - (if format == "sha1" { 20u64 } else { 32u64 })
+                let bytes = data.view_of()
+                if format == "sha1" {
+                    let hash = std.crypto.Sha1.new()
+                    hash.update(bytes[..end])
+                    assert std.bytes.eq(hash.finish(), bytes[end..])
+                } else {
+                    assert std.bytes.eq(std.crypto.sha256(bytes[..end]), bytes[end..])
+                }
+                let _ = wt.git(["fsck", "--full", "--no-dangling"])?
+                assert wt.git(["status", "--porcelain"])?.is_empty()
+                put("${wt.dir}/file", "two\n")?
+                assert wt.git(["status", "--porcelain"])? == " M file\n"
+            }
+        }
+    }
+}
+
 test "committed attributes take precedence over a dirty attributes file" {
     provide { std.sys.Host, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sap-attrs-")?
