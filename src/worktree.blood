@@ -243,7 +243,7 @@ priv fn create(req: Request, args: Vec<str>, dirs: Vec<str>, watcher: std.sys.Si
             },
             .None => {
                 let purpose: Preparation = if dirs.is_empty() { .Normal } else { .WithIncludes }
-                prepare(repo, stage, watcher, mut timings, purpose)?
+                prepare(repo, stage, watcher, mut timings, purpose, req.start is .Revision(_))?
             },
         }
         if !dirs.is_empty() {

@@ -1,5 +1,36 @@
 namespace tools
 
+test "borrow tracked bytes at the requested tip but include only the caller's ignored files" {
+    provide { std.sys.Host, std.os.Libc, Darwin } {
+        let tmp = std.r#test.TempDir.with_prefix("sap-donor-")?
+        defer tmp.close()?
+        let r = seed(tmp.path())?
+        let _ = r.git(["worktree", "add", "-b", "other", "../other tree"])?
+        let other = r.at(tmp.join("other tree")?)
+        put("${other.dir}/keep", std.text.repeat("diverged", 32768))?
+        other.commit()?
+        put("${r.dir}/file", "private\n")?
+        let _ = r.git(["add", "file"])?
+        let index = std.sys.Fs.read("${r.dir}/.git/index")?
+        for tree in [r.dir.clone(), other.dir.clone()] {
+            std.sys.Fs.make_dir_all("$tree/cache")?
+            put("$tree/cache/name", tree)?
+        }
+        let _ = other.native(["-b", "topic", "../wt", "main", "--include", "cache"])?
+        let wt = tmp.join("wt")?
+        let copy = allocation("$wt/keep")?
+        assert copy.clone_id != 0 && copy.clone_id == allocation("${r.dir}/keep")?.clone_id
+        assert text("$wt/file")? == "one\n" && text("$wt/cache/name")? == other.dir
+        assert text("${r.dir}/file")? == "private\n"
+        assert std.sys.Fs.read("${r.dir}/.git/index")? == index
+        assert r.at(wt).git(["status", "--porcelain"])?.is_empty()
+        let _ = r.native(["-d", "../reverse", "other"])?
+        let reverse = allocation(tmp.join("reverse/keep")?)?
+        assert reverse.clone_id != 0 && reverse.clone_id == allocation("${other.dir}/keep")?.clone_id
+        compare(r, tmp.join("reverse")?, "other")?
+    }
+}
+
 test "branching from a remote tip shares matching files and preserves upstream tracking" {
     provide { std.sys.Host, std.os.Libc, Darwin } {
         let tmp = std.r#test.TempDir.with_prefix("sap-remote-tip-")?

@@ -1,5 +1,32 @@
 namespace sap
 
+// A worktree at the requested commit is likely to share more bytes. Its
+// HEAD only guides selection: verify every clone against our private index.
+// Keep Git commands, user hooks and --include relative to the caller.
+priv fn donor_root(repo: Repo) -> str
+    needs { std.sys.Process, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let list = capture(git(["worktree", "list", "--porcelain", "-z"]))?
+    let head = "HEAD ${repo.commit}"
+    let candidate = ""
+    for record in list.split("\0\0") {
+        let fields = record.split_views("\0")
+        if fields.len() < 2 || fields[1] != head || !fields[0].starts_with("worktree /") { continue }
+        let root: view str = fields[0]["worktree ".len()..fields[0].len()]
+        if root == repo.root { return repo.root.clone() }
+        if candidate.is_empty() && !record.contains("\0prunable") { candidate = root.to_owned() }
+    }
+    if candidate.is_empty() || std.sys.Fs.lstat(candidate)?.dev != std.sys.Fs.stat(repo.admin)?.dev {
+        return repo.root.clone()
+    }
+    // A stale registration can point at another repository or its subdirectory.
+    let found = inspect(candidate)?
+    if found.root == candidate && found.common == repo.common && found.commit == repo.commit {
+        move candidate
+    } else {
+        repo.root.clone()
+    }
+}
+
 // The stage starts empty. Collect each ancestor once, then create each
 // level in parallel before starting on its children.
 priv fn ancestors(root: str, groups: Map<str, Vec<u64>>) -> Set<str>
@@ -32,7 +59,7 @@ priv enum CloneMethod { PerFile, Directory }
 @derive(Copy)
 priv struct Job { id: u64, method: CloneMethod, text: bool }
 
-priv fn plan(repo: Repo, stage: Stage, entries: Vec<Entry>, policy: Policy, mask: u16, bulk: bool)
+priv fn plan(donor: str, stage: Stage, entries: Vec<Entry>, policy: Policy, mask: u16, bulk: bool)
     -> Vec<Job> needs { std.sys.Fs, std.tasks.Tasks, std.os.Libc, Darwin, std.sys.FsSys } fails { std.sys.IoError, Problem } {
     let groups: Map<str, Vec<u64>> = Map.new()
     for i in 0..entries.len() {
@@ -54,7 +81,7 @@ priv fn plan(repo: Repo, stage: Stage, entries: Vec<Entry>, policy: Policy, mask
             } else {
                 let dest = "${stage.tree}/$dir"
                 let method: CloneMethod = if bulk && ids.len() >= 4 {
-                    clone_leaf("${repo.root}/$dir", dest, entries, ids, mask)?
+                    clone_leaf("$donor/$dir", dest, entries, ids, mask)?
                 } else { .PerFile }
                 if method is .PerFile { std.sys.Fs.create_dir(dest)? }
                 .Ok(method)
