@@ -87,7 +87,7 @@ priv fn check_destination(path: str, inferred: bool)
     fail Problem { why: "$path already exists. Choose a different path with git sap new -b <branch> <path>." }
 }
 
-priv struct Request { path: str, start: Start }
+priv struct Request { path: view str, start: Start }
 
 priv fn start_point(rev: str) -> Option<Start> from { rev } {
     // `@` can name a local branch even though rev-parse treats it as HEAD.
@@ -111,7 +111,7 @@ priv fn request(args: Vec<str>) -> Option<Request> from { args } {
         .None => .Head,
         .Some(rev) => start_point(rev)?,
     }
-    .Some(Request { path: path.to_owned(), start })
+    .Some(Request { path, start })
 }
 
 priv fn add_include(mut dirs: Vec<str>, move path: str) fails { Problem } {

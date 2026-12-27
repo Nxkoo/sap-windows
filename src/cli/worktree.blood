@@ -17,16 +17,17 @@ priv fn discover_shortcut(revision: Option<str>) -> Discovery
 
 priv fn preflight(req: Request, repo: Repo) -> str
     needs { std.sys.Process, std.sys.Fs } fails { Problem, std.sys.IoError } {
-    if std.sys.Fs.exists(req.path)? { fail Problem { why: "destination exists" } }
-    let destination = std.sys.Fs.resolve(req.path)?
-    let parent = std.path.parent_view(destination) ?? "/"
+    let path = req.path.to_owned()
+    if std.sys.Fs.exists(path)? { fail Problem { why: "destination exists" } }
+    let destination = std.sys.Fs.resolve(path)?
+    let parent = std.path.parent_view(destination) ?? fail Problem { why: "invalid destination" }
     if std.sys.Fs.stat(parent)?.dev != std.sys.Fs.stat(repo.admin)?.dev {
         fail Problem { why: "destination on another volume" }
     }
     if req.start is .InferBranch {
-        let name = std.path.file_name_view(destination) ?? ""
+        let name = std.path.file_name_view(destination) ?? fail Problem { why: "invalid destination" }
         let branch = output(git(["show-ref", "--verify", "--quiet", "refs/heads/$name"]))?
-        if exit_code(branch.status) != 1 { fail Problem { why: "existing or ambiguous branch" } }
+        if !(branch.status is .Code { code: 1 }) { fail Problem { why: "existing or ambiguous branch" } }
     }
     destination
 }
@@ -59,7 +60,7 @@ priv fn release_lock(path: str, fd: std.os.Fd) needs { std.sys.Fs, std.sys.Stdio
 priv fn install(repo: Repo, stage: Stage, dest: str)
     needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.FsSys } fails { std.sys.IoError, Problem } {
     let target = inspect(dest)?
-    let admin_parent = std.path.parent_view(target.admin) ?? ""
+    let admin_parent = std.path.parent_view(target.admin) ?? fail Problem { why: "invalid worktree directory" }
     // Git can report the on-disk spelling of a case-insensitive APFS path.
     let root = std.sys.Fs.lstat(dest)?
     if !(root.kind is .Dir) || root.file_id() != std.sys.Fs.lstat(target.root)?.file_id()
@@ -75,9 +76,8 @@ priv fn install(repo: Repo, stage: Stage, dest: str)
     let path = one_line(link)?
     let back = if path.starts_with("/") { path } else { "${target.admin}/$path" }
     let resolved = std.sys.Fs.resolve(back)?
-    let parent = std.path.parent_view(resolved) ?? ""
-    let name = std.path.file_name_view(resolved) ?? ""
-    if name != ".git" || std.sys.Fs.lstat(parent)?.file_id() != root.file_id() {
+    let parent = std.path.parent_view(resolved) ?? fail Problem { why: "invalid worktree backlink" }
+    if !(std.path.file_name_view(resolved) is .Some(".git")) || std.sys.Fs.lstat(parent)?.file_id() != root.file_id() {
         fail Problem { why: "worktree registration points elsewhere" }
     }
     let index = "${target.admin}/index"

@@ -37,7 +37,7 @@ priv fn worktree(action: str, args: Vec<str>, mode: WorktreeMode = .Normal)
 }
 
 priv fn one_line(text: str) -> str fails { Problem } {
-    let line = text.strip_suffix("\n") ?? ""
+    let line = text.strip_suffix("\n") ?? fail Problem { why: "expected one line from Git" }
     if line.is_empty() || line.contains("\n") {
         fail Problem { why: "expected one line from Git" }
     }

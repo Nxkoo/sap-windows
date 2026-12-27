@@ -1,5 +1,10 @@
 namespace sap
 
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn check_request_budget(args: Vec<str>) -> Option<Request> from { args } {
+    request(args)
+}
+
 test "recognize checkout forms and preserve explicit revisions" {
     assert request([]).is_none()
     assert request(["--detach"]).is_none()
@@ -13,8 +18,9 @@ test "recognize checkout forms and preserve explicit revisions" {
     assert request(["../wt", "HEAD"]) is .Some(Request { start: .Head, .. })
     assert request(["../wt"]) is .Some(Request { start: .InferBranch, .. })
     assert request(["../wt", "HEAD~1"]) is .Some(Request { start: .Revision("HEAD~1"), .. })
-    let args: Vec<str> = ["--detach", "../wt", "origin/a-long-starting-revision-with-λ"]
-    assert request(args) is .Some(Request { start: .Revision(rev), .. }) && rev == args[2]
+    let args: Vec<str> = ["--detach", "../a-long-worktree-path-with-λ", "origin/a-long-starting-revision-with-λ"]
+    assert check_request_budget(args) is .Some(Request { path, start: .Revision(rev) })
+        && path == args[1] && rev == args[2]
     for rev in ["", "-", "@", ":/subject", "--no-checkout"] {
         assert request(["../wt", rev.clone()]).is_none()
     }
@@ -257,7 +263,15 @@ test "unset text overrides inherited LF regardless of attribute order" {
     assert p.checkout.is_empty()
 }
 
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn check_pair_budget(pair: str) -> (view str, Option<view str>) from { pair } {
+    config_pair(pair)
+}
+
 test "checkout settings require a recognized key and a single supported value" {
+    let record = "hook.sap-prewarm.command\n/long path with spaces and λ"
+    let (key, value) = check_pair_budget(record)
+    assert key == "hook.sap-prewarm.command" && value is .Some("/long path with spaces and λ")
     for key in ["core.autocrlf", "core.sparsecheckout", "worktree.guessremote"] {
         assert check_config("$key\nFALSE\0")? is .Available
         for value in ["", "\ntrue", "\nfalse\ntrue"] {

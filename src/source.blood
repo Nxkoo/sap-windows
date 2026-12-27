@@ -6,9 +6,9 @@ priv enum Warming { Disabled, Available, Configured(str) }
 // Git can return a bare key or a multiline value. Neither can enable a
 // hook or satisfy a setting that requires a single value.
 priv fn config_pair(pair: str) -> (view str, Option<view str>) from { pair } {
-    let fields = pair.split_views("\n")
-    let value: Option<view str> = if fields.len() == 2 { .Some(fields[1]) } else { .None }
-    (fields[0], value)
+    let end = pair.find("\n") ?? return (pair, .None)
+    if pair[end + 1..pair.len()].contains("\n") { return (pair[..end], .None) }
+    (pair[..end], .Some(pair[end + 1..pair.len()]))
 }
 
 // Git runs reference-transaction hooks during registration. Other hook
