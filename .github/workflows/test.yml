@@ -25,7 +25,9 @@ jobs:
       - run: blood check
       - run: blood lint --dead --entry sap.main sap
       - run: blood test
-      - run: blood test --engine vm --fuzz 1024 -k 'path scanning'
+      - run: blood test --guard --skip-tag fuzz
+      - run: blood test --asan --skip-tag fuzz
+      - run: blood test --engine vm --fuzz 1024 --tag fuzz
       - run: blood build --release -o git-sap
       - working-directory: tools
         run: |
