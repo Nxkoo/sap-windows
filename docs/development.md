@@ -29,7 +29,16 @@ Suppose you’ve edited `README.md` and left a large `assets` folder untouched. 
 
 `git sap new -b feature/auth` picks a folder beside the checkout root, even if you run it from a subdirectory. Slashes become hyphens, so `feature/auth` and `feature-auth` pick the same folder. If it already exists, Sap stops before creating the branch. To choose another folder, use `git sap new -b feature/auth ../auth`.
 
-For sharing, choose a **new folder on the same APFS volume**. For example, `git sap new -b feature/ui ../ui origin/main` starts at your local `origin/main` without fetching. Sap looks for matching files in the worktree you ran it from. It passes `origin/main` through to Git so your usual branch tracking settings apply.
+Use `--from` with `-b` to choose a start point and let Sap name the folder. From the root of `orchard`, either command creates the same new worktree:
+
+```sh
+git sap new -b fix/ui --from main
+git sap new -b fix/ui ../orchard-fix-ui main
+```
+
+With an explicit folder, Git’s argument order applies: `git sap new -b fix/ui main` creates a folder called `main` and starts at `HEAD`. Both `new` and `add` accept `--from <start-point>` or `--from=<start-point>` once, without a path. You can combine either form with `--include`.
+
+For sharing, choose a **new folder on the same APFS volume**. For example, `git sap new -b feature/ui --from origin/main` starts at your local `origin/main` without fetching. Sap looks for matching files in the worktree you ran it from. It passes `origin/main` through to Git so your usual branch tracking settings apply.
 
 Sap rechecks explicit revisions other than `HEAD` just before registration. If a name is ambiguous or the revision has moved, Sap hands the original request to `git worktree add`. Git also handles existing empty destinations, sparse checkouts, submodules, custom filters, post-checkout hooks and some Git settings. With [`--include`](#including-ignored-directories), Sap stops instead of falling back to Git.
 
@@ -59,9 +68,9 @@ With `--include`, Sap rechecks the start point after copying, even for `HEAD`. I
 **Prewarming trades CPU time and disk space for a shorter wait at `git sap new`.** It’s off by default. Ordinary use creates no pool, installs no hook and starts no refill worker.
 
 ```sh
-git sap warm main          # prepare one private checkout of local main
-git sap new -b fix/search  # use the spare if HEAD matches main
-git sap cool               # remove the hook and unused spare
+git sap warm main                      # prepare one private checkout of local main
+git sap new -b fix/search --from main  # use it even while working on a different branch
+git sap cool                           # remove the hook and unused spare
 ```
 
 `warm` accepts any existing local branch and waits for initial preparation. It requires Git with named hook support (`git hook list`, introduced in [Git 2.54](https://github.com/git/git/blob/v2.54.0/Documentation/RelNotes/2.54.0.adoc)).

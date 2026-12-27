@@ -7,6 +7,7 @@ test "command help and usage errors work outside a repository" {
         let r = environment(tmp.path(), false)?
         let help = r.git(["sap", "-h"])?
         assert help.contains("../<repo>-feature-auth")
+        assert help.contains("--from <start-point>")
         assert help.contains("APFS")
         for action in ["new", "add", "warm", "cool"] {
             for flag in ["-h", "--help"] {
@@ -75,6 +76,7 @@ test "only explicit destinations can reuse an empty folder" {
         let dst = "${r.dir}-demo"
         std.sys.Fs.make_dir_all(dst)?
         let _ = r.reject(["sap", "new", "-b", "demo"])?
+        let _ = r.reject(["sap", "new", "-b", "demo", "--from", "main"])?
         assert std.sys.Fs.list(dst)?.is_empty()
         let _ = r.git(["sap", "new", "-b", "demo", dst.clone()])?
         assert r.at(dst).git(["branch", "--show-current"])? == "demo\n"

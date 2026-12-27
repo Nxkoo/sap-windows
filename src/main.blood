@@ -4,15 +4,17 @@ priv const HELP: str = """
 git sap — Copy-on-write Git worktrees for Apple Silicon Macs
 
   git sap new -b <branch> [<path> [<start-point>]] [--include <dir>]...
+  git sap new -b <branch> --from <start-point> [--include <dir>]...
   git sap new [--detach] <path> [<start-point>] [--include <dir>]...
   git sap list [--porcelain] [-z]
   git sap remove [--force] <path>
   git sap warm <branch>            # opt in: keep one spare for a local branch
   git sap cool                     # remove Sap's hook and unused spare
 
-  git sap new -b feature/auth     # creates ../<repo>-feature-auth
+  git sap new -b feature/auth        # creates ../<repo>-feature-auth
+  git sap new -b fix/ui --from main  # creates ../<repo>-fix-ui from main
   git sap new -b fix/ui ../ui origin/main --include node_modules
-  git sap new ../login fix/login  # checks out the existing fix/login branch
+  git sap new ../login fix/login     # checks out the existing fix/login branch
 
 Use a new path on the same APFS volume to share matching files from the
 current worktree. The start point defaults to HEAD. Removal keeps the branch.
@@ -116,30 +118,44 @@ priv fn add_include(mut dirs: Vec<str>, move path: str) fails { Problem } {
     dirs.push(move dir)
 }
 
-@derive(Copy)
-priv enum ArgMode { Options, GitValue, IncludeValue, Literal }
+priv fn set_from(mut start: Option<str>, move rev: str) fails { Problem } {
+    if start.is_some() { fail Problem { why: "use --from only once" } }
+    if rev.is_empty() || rev.starts_with("-") { fail Problem { why: "--from needs a start point" } }
+    start = .Some(move rev)
+}
 
-// Strip only Sap's option. After `--` even "--include" is a Git operand.
-priv fn split_includes(move words: Vec<str>) -> (Vec<str>, Vec<str>) fails { Problem } {
+@derive(Copy)
+priv enum ArgMode { Options, GitValue, IncludeValue, FromValue, Literal }
+
+// Strip Sap's options only where Git isn't expecting a value or literal.
+priv fn split_options(move words: Vec<str>) -> (Vec<str>, Vec<str>, Option<str>) fails { Problem } {
     let args: Vec<str> = Vec.with_capacity(words.len())
     let dirs: Vec<str> = []
+    let start: Option<str> = .None
     let mode: ArgMode = .Options
     for word in move words {
         match (mode, word) {
             (.Literal, _) => args.push(move word),
             (.GitValue, _) => { args.push(move word); mode = .Options },
             (.IncludeValue, _) => { add_include(mut dirs, move word)?; mode = .Options },
+            (.FromValue, _) => { set_from(mut start, move word)?; mode = .Options },
             (.Options, "--") => { args.push(move word); mode = .Literal },
             (.Options, "--reason" | "-b" | "-B") => { args.push(move word); mode = .GitValue },
             (.Options, "--include") => mode = .IncludeValue,
-            (.Options, _) => match try word.strip_prefix("--include=") {
-                .Ok(dir) => add_include(mut dirs, move dir)?,
-                .Err(_) => args.push(move word),
+            (.Options, "--from") => mode = .FromValue,
+            (.Options, _) => {
+                if (try word.strip_prefix("--include=")) is .Ok(dir) { add_include(mut dirs, move dir)? }
+                else if (try word.strip_prefix("--from=")) is .Ok(rev) { set_from(mut start, move rev)? }
+                else { args.push(move word) }
             },
         }
     }
     if mode is .IncludeValue { fail Problem { why: "--include needs an ignored directory" } }
-    (args, dirs)
+    if mode is .FromValue { fail Problem { why: "--from needs a start point" } }
+    if start.is_some() && (args.len() != 2 || args[0] != "-b") {
+        fail Problem { why: "use --from with -b and no path. Try git sap new -b <branch> --from <start-point>." }
+    }
+    (args, dirs, start)
 }
 
 priv fn run() -> u8 needs { Checkout }
@@ -178,7 +194,7 @@ priv fn run() -> u8 needs { Checkout }
 }
 
 priv fn add(move words: Vec<str>) -> u8 needs { Checkout } fails { std.sys.IoError, Problem } {
-    let (args, dirs) = split_includes(move words)?
+    let (args, dirs, start) = split_options(move words)?
     if args.is_empty() {
         std.sys.Stdio.eprintln(HELP)
         return 129
@@ -189,7 +205,10 @@ priv fn add(move words: Vec<str>) -> u8 needs { Checkout } fails { std.sys.IoErr
     }
     if args[0] == "-b" && args.len() >= 2 && args.len() <= 4 {
         let inferred = args.len() == 2
-        if inferred { args.push(shortcut(args[1])?) }
+        if inferred {
+            args.push(shortcut(args[1])?)
+            if move start is .Some(rev) { args.push(move rev) }
+        }
         if !args[2].starts_with("-") { check_destination(args[2], inferred)? }
         if inferred { std.sys.Stdio.eprintln("sap: ${args[2]}") }
     }

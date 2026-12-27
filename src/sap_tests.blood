@@ -26,31 +26,50 @@ test "recognize checkout forms and preserve explicit revisions" {
 }
 
 test "strip repeated include options, preserving Git operands" {
-    let (args, dirs) = split_includes(["--include", "web/cache/", "-b", "demo", "--include=other dir"])?
+    let (args, dirs, start) = split_options(["--include", "web/cache/", "-b", "demo", "--include=other dir"])?
     assert args == ["-b", "demo"]
     assert dirs == ["web/cache", "other dir"]
-    let (literal, none) = split_includes(["--", "--include", "HEAD"])?
-    assert literal == ["--", "--include", "HEAD"]
-    assert none.is_empty()
-    let (lock, empty) = split_includes(["--lock", "--reason", "--include", "../wt"])?
+    assert start.is_none()
+    let (literal, none, no_start) = split_options(["--", "--include", "--from=main"])?
+    assert literal == ["--", "--include", "--from=main"]
+    assert none.is_empty() && no_start.is_none()
+    let (lock, empty, _) = split_options(["--lock", "--reason", "--include", "../wt"])?
     assert lock == ["--lock", "--reason", "--include", "../wt"]
     assert empty.is_empty()
     for flag in ["-b", "-B", "--reason"] {
-        let (git_args, selected) = split_includes([
+        let (git_args, selected, _) = split_options([
             flag.clone(), "--", "--include=cache/", "--", "--include=literal", "--include",
         ])?
         assert git_args == [flag.clone(), "--", "--", "--include=literal", "--include"]
         assert selected == ["cache"]
     }
-    assert (try split_includes(["--include"])).is_err()
-    assert (try split_includes(["--include="])).is_err()
-    assert (try split_includes(["--include=cache//"])).is_err()
+    assert (try split_options(["--include"])).is_err()
+    assert (try split_options(["--include="])).is_err()
+    assert (try split_options(["--include=cache//"])).is_err()
     for bad in ["", "/", "/tmp", ".", "../src", "dir//a", "foo/.GIT/bar", ":!", "--detach"] {
-        assert (try split_includes(["--include", bad.clone()])).is_err()
+        assert (try split_options(["--include", bad.clone()])).is_err()
     }
     for other in ["cache", "cache/lib", "cache/lib/sub"] {
-        assert (try split_includes(["--include=cache/lib", "--include", other.clone()])).is_err()
+        assert (try split_options(["--include=cache/lib", "--include", other.clone()])).is_err()
     }
+}
+
+test "from selects one start point for an inferred sibling" {
+    let (args, dirs, start) = split_options(["-b", "demo", "--from", "main", "--include=cache"])?
+    assert args == ["-b", "demo"] && dirs == ["cache"] && start is .Some("main")
+    let (early, _, remote) = split_options(["--from=origin/main", "-b", "demo"])?
+    assert early == args && remote is .Some("origin/main")
+    let (positional, _, implicit) = split_options(["-b", "demo", "main"])?
+    assert positional == ["-b", "demo", "main"] && implicit.is_none()
+    let (lock, _, reason) = split_options(["--lock", "--reason", "--from", "../wt"])?
+    assert lock == ["--lock", "--reason", "--from", "../wt"] && reason.is_none()
+    let invalid: Vec<Vec<str>> = [
+        ["--from", "main"], ["-d", "../wt", "--from=main"], ["-b", "demo", "--from"],
+        ["-b", "demo", "--from="], ["-b", "demo", "--from", ""], ["-b", "demo", "--from", "--detach"],
+        ["-b", "demo", "--from=main", "--from", "HEAD"],
+        ["-b", "demo", "../wt", "--from", "main"], ["-b", "demo", "--from", "main", "HEAD"],
+    ]
+    for bad in move invalid { assert (try split_options(move bad)).is_err() }
 }
 
 test "relative links stay inside each individual include" {

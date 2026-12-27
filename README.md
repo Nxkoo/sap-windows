@@ -60,7 +60,8 @@ SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.sdk \
 | Task | Command |
 | --- | --- |
 | Start a branch in a sibling folder | `git sap new -b feature/auth` |
-| Start a branch from `origin/main` | `git sap new -b feature/ui ../ui origin/main` |
+| Start from `main` while on another branch | `git sap new -b fix/ui --from main` |
+| Start from `origin/main` in `../ui` | `git sap new -b feature/ui ../ui origin/main` |
 | [Clone an ignored directory](docs/development.md#including-ignored-directories) | `git sap new -b fix/ui --include node_modules` |
 | Choose a folder | `git sap new -b fix/login ../login` |
 | Try an idea without a branch | `git sap new --detach ../experiment` |

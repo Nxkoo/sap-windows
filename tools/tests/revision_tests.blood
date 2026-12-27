@@ -114,5 +114,53 @@ test "explicit revisions claim only a spare matching the requested commit" {
         assert hit.contains("prewarmed checkout")
         assert std.sys.Fs.stat(tmp.join("wt/keep")?)?.inode == before
         compare(r, tmp.join("wt")?, "main")?
+
+        let sibling = r.at("${r.dir}-fix-ui")
+        let shortcut = r.at("${r.dir}/dir").native(["-b", "fix/ui", "--from", "main"])?
+        wait_for_workers(shortcut)?
+        assert shortcut.contains("prewarmed checkout")
+        assert sibling.rev()? == r.rev("main")?
+        assert sibling.git(["branch", "--show-current"])? == "fix/ui\n"
+        assert text("${sibling.dir}/file")? == "one\n"
+        assert r.git(["branch", "--show-current"])? == "other\n"
+    }
+}
+
+test "add --from keeps remote tracking and includes the invoking worktree's cache" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("sap-from-")?
+        defer tmp.close()?
+        let r = seed(tmp.path())?
+        let _ = r.git(["remote", "add", "origin", "."])?
+        let _ = r.git(["update-ref", "refs/remotes/origin/main", "HEAD"])?
+        put("${r.dir}/file", "later\n")?
+        r.commit()?
+        std.sys.Fs.make_dir_all("${r.dir}/cache")?
+        put("${r.dir}/cache/data", "local")?
+        let log = r.trace(["sap", "add", "-b", "demo", "--include", "cache", "--from=origin/main"])?
+        let wt = r.at("${r.dir}-demo")
+        assert log.contains("sap: APFS:") && log.contains("sap: included")
+        assert wt.rev()? == r.rev("origin/main")?
+        assert wt.git(["rev-parse", "--abbrev-ref", "@{upstream}"])? == "origin/main\n"
+        assert text("${wt.dir}/file")? == "one\n"
+        assert text("${wt.dir}/cache/data")? == "local"
+    }
+}
+
+test "from expands before Git fallback and rejects conflicting operands before registration" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("sap-from-git-")?
+        defer tmp.close()?
+        let r = seed(tmp.path())?
+        put("${r.dir}/later", "only here")?
+        r.commit()?
+        r.env.insert("SAP_NO_CLONE", "1")
+        let error = r.reject(["sap", "new", "-b", "demo", "../other", "--from", "HEAD~1"])?
+        assert error.contains("--from")
+        assert !std.sys.Fs.exists(tmp.join("other")?)?
+        let _ = r.reject(["show-ref", "--verify", "--quiet", "refs/heads/demo"])?
+        let log = r.trace(["sap", "new", "-b", "demo", "--from", "HEAD~1"])?
+        assert log.contains("git worktree add")
+        compare(r, "${r.dir}-demo", "HEAD~1")?
     }
 }
