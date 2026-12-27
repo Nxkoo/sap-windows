@@ -64,7 +64,7 @@ test "a damaged spare cannot transfer edits, extras, ignored files or attributes
         let pool = warm(r)?
         let slot = "$pool/slot-0"
         let tree = "$slot/tree"
-        for change in ["edit", "extra", "ignored", "symlink", "empty", "index", "mode", "tag"] {
+        for change in ["edit", "extra", "ignored", "symlink", "root", "empty", "index", "mode", "tag"] {
             match change {
                 "edit" => {
                     let old = std.sys.Fs.stat("$tree/file")?.modified
@@ -79,6 +79,10 @@ test "a damaged spare cannot transfer edits, extras, ignored files or attributes
                 "symlink" => {
                     std.sys.Fs.remove_tree("$tree/dir")?
                     std.sys.Fs.symlink("${r.dir}/dir", "$tree/dir")?
+                },
+                "root" => {
+                    std.sys.Fs.remove_tree(tree)?
+                    std.sys.Fs.symlink(r.dir, tree)?
                 },
                 "empty" => std.sys.Fs.make_dir_all("$tree/$nested/new")?,
                 "index" => put("$slot/index", "bad")?,
@@ -95,6 +99,27 @@ test "a damaged spare cannot transfer edits, extras, ignored files or attributes
             assert std.sys.Fs.stat("$wt/dir")?.kind is .Dir
             assert untagged(r, "$wt/keep")?
         }
+    }
+}
+
+test "a replacement ref can invalidate a spare without moving the watched branch" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("sap-replace-")?
+        defer tmp.close()?
+        let r = seed(tmp.path())?
+        let old = r.rev()?
+        put("${r.dir}/file", "two\n")?
+        r.commit()?
+        let tip = r.rev()?
+        let pool = warm(r)?
+        let _ = r.git(["replace", tip.clone(), old.clone()])?
+        assert r.rev("refs/heads/main")? == tip
+        assert text("$pool/slot-0/tree/file")? == "two\n"
+        let log = r.native(["-d", "../replacement"])?
+        wait_for_workers(log)?
+        assert log.contains("discarding spare") && !log.contains("prewarmed checkout")
+        assert text(tmp.join("replacement/file")?)? == "one\n"
+        assert text("${r.dir}/file")? == "two\n"
     }
 }
 

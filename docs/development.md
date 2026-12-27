@@ -93,7 +93,9 @@ After an update or a successful matching checkout, a [short-lived worker](../src
 
 The private spare lives in `sap-pool-v1` under Git’s common directory, shared by linked worktrees. It has its own files and index and stays out of `git worktree list`. APFS shares unchanged file data; directory metadata, the index and files written by Git still cost space. A valid spare has no time limit. `new` can use it only when the requested commit, selected branch tip and spare all agree.
 
-`new` claims a matching spare by exclusive rename into its private stage. Sap [checks the index and checkout attributes](../src/prewarm/spare.blood) against fingerprints saved at preparation, checks the current umask and asks Git to compare the index with the requested commit. It checks every file and ancestor for changes using APFS identity, type, permissions, size, nanosecond modification and change times, and link counts. This catches extra entries even in ignored directories. The checks rely on private storage in a trusted local repository; they don’t rehash each file’s contents. A missing or rejected spare takes the ordinary preparation path. Registration and installation use the same safeguards either way.
+`new` claims a matching spare by exclusive rename into its private stage. Sap checks the directory, current umask and saved index fingerprint. It then [runs three checks concurrently](../src/prewarm/spare.blood): compare the checkout attributes with those saved at preparation, ask Git to compare the index with the requested commit, and inspect every file and ancestor. Local attributes and replacement refs can change even when the branch tip stays put.
+
+The file checks use APFS identity, type, permissions, size, nanosecond modification and change times, and link counts. This catches extra entries even in ignored directories. The checks rely on private storage in a trusted local repository; they don’t rehash each file’s contents. A missing or rejected spare takes the ordinary preparation path. Registration and installation use the same safeguards either way.
 
 ### Turning it off
 

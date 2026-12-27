@@ -62,11 +62,13 @@ priv fn seal(repo: Repo, stage: Stage, entries: Vec<Entry>, attrs: str, counts: 
 }
 
 priv fn validate_spare(repo: Repo, stage: Stage, mask: u16) -> Counts
-    needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { Problem, std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc, std.tasks.Tasks } fails { Problem, std.sys.IoError } {
     let info = small_text("${stage.dir}/ready")
     let fields = info.split_views(" ")
+    // Both Git children use this directory as their working directory.
+    let root = std.sys.Fs.lstat(stage.tree)?
     if fields.len() != 7 || fields[0] != repo.commit
-        || (std.sys.Fs.lstat(stage.tree)?.mode & 0o777) != mask {
+        || !(root.kind is .Dir) || (root.mode & 0o777) != mask {
         fail Problem { why: "stale spare or different permissions" }
     }
     let index = std.sys.Fs.read_regular_bounded_nofollow(stage.index, 128 * 1024 * 1024)?
@@ -77,14 +79,17 @@ priv fn validate_spare(repo: Repo, stage: Stage, mask: u16) -> Counts
         total: std.num.parse_u64(fields[2]) ?? 0,
         bulk: std.num.parse_u64(fields[3]) ?? 0,
     }
-    if counts.total != entries.len() || counts.shared == 0 || counts.shared > counts.total
-        || counts.bulk > counts.total || tree_stamp(stage, entries)? != fields[5] {
+    if counts.total != entries.len() || counts.shared == 0 || counts.shared > counts.total || counts.bulk > counts.total {
         fail Problem { why: "changed spare contents" }
     }
-    // Global and .git/info attributes can change for the same commit.
-    if fingerprint(attributes(stage, entries)?) != fields[6] {
-        fail Problem { why: "changed checkout attributes" }
+    // Both Git commands read the verified index. Attributes and replacement
+    // refs can change while the spare waits, even at the same commit ID.
+    let (tree, attrs, _) = all {
+        tree_stamp(stage, entries)?,
+        attributes(stage, entries)?,
+        capture(staged(stage, ["diff-index", "--quiet", "--cached", repo.commit.clone(), "--"]))?,
     }
-    let _ = capture(staged(stage, ["diff-index", "--quiet", "--cached", repo.commit.clone(), "--"]))?
+    if tree != fields[5] { fail Problem { why: "changed spare contents" } }
+    if fingerprint(attrs) != fields[6] { fail Problem { why: "changed checkout attributes" } }
     counts
 }
