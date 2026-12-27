@@ -97,6 +97,10 @@ priv fn feed(cmd: std.sys.Command, input: [u8]) -> str
     git_stdout(feed_status(cmd, input)?)?
 }
 
+// With only a path, Git infers a branch name from the destination.
+@derive(Copy)
+priv enum Start { InferBranch, Head, Revision(view str) }
+
 priv struct Repo {
     root: str,
     admin: str,

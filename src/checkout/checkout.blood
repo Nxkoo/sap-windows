@@ -1,5 +1,20 @@
 namespace sap
 
+priv bundle Checkout = {
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Signals,
+    Darwin, std.sys.FsSys, std.os.Libc, std.tasks.Tasks,
+}
+
+@derive(Copy)
+priv struct Cancelled { code: u8 }
+
+priv fn check_signal(watcher: std.sys.SignalWatcher)
+    needs { std.sys.Signals } fails { Cancelled, std.sys.IoError } {
+    if std.sys.Signals.try_recv(watcher)? is .Some(signal) {
+        fail Cancelled { code: 128 + signal.number().to_u8() }
+    }
+}
+
 // `check-attr --all -z` returns path/name/value triples. Only LF
 // normalization is eligible for the text check in verify_blob.
 @derive(Copy)

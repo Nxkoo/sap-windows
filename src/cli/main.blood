@@ -37,14 +37,6 @@ Use --slots for simultaneous checkouts. Each spare takes time and disk space.
 
 """
 
-priv fn enabled(name: str) -> bool needs { std.sys.Env } {
-    (std.sys.Env.var(name) ?? "") == "1"
-}
-
-priv fn trace(message: str) needs { std.sys.Env, std.sys.Stdio } {
-    if enabled("SAP_TRACE") { std.sys.Stdio.eprintln("sap: $message") }
-}
-
 priv fn sibling(root: str, branch: str) -> str {
     let suffix = branch.replace("/", "-")
     "$root-$suffix"
@@ -95,9 +87,6 @@ priv fn check_destination(path: str, inferred: bool)
     fail Problem { why: "$path already exists. Choose a different path with git sap new -b <branch> <path>." }
 }
 
-// With only a path, Git infers a branch name from the destination.
-@derive(Copy)
-priv enum Start { InferBranch, Head, Revision(view str) }
 priv struct Request { path: str, start: Start }
 
 priv fn start_point(rev: str) -> Option<Start> from { rev } {
