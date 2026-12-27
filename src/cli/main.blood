@@ -87,6 +87,7 @@ priv fn check_destination(path: str, inferred: bool)
     fail Problem { why: "$path already exists. Choose a different path with git sap new -b <branch> <path>." }
 }
 
+@derive(Copy)
 priv struct Request { path: view str, start: Start }
 
 priv fn start_point(rev: str) -> Option<Start> from { rev } {

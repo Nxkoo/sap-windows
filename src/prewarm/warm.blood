@@ -107,7 +107,10 @@ priv fn check_hooks(repo: Repo, hook: HookCheck) -> HookCheck
             capture(git(["hook", "list", "-z", "reference-transaction"]), true)?,
             hook_entries(false)?,
         }
-    } catch { _ => return .Normal }
+    } catch {
+        Problem { .. } => return .Normal,
+        std.sys.IoError { .. } => return .Normal,
+    }
     if hooks == "sap-prewarm\0" && config == hook_records(command) {
         .Verified(before)
     } else { .Normal }
