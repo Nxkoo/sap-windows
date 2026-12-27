@@ -229,9 +229,9 @@ priv fn create(req: Request, args: Vec<str>, dirs: Vec<str>, watcher: std.sys.Si
     let (counts, mode) = {
         // Only preparation failures can discard the stage unconditionally.
         errdefer discard(stage)
-        let spare: Option<(Stage, Counts, HookCheck)> = if watched.is_some() {
+        let spare: Option<(Stage, Counts, HookCheck)> = if watched is .Some(watch) {
             let hook = if dirs.is_empty() { registration_hook(args, watched, warming) } else { HookCheck.Normal }
-            take_spare(repo, stage, mut timings, hook)
+            take_spare(repo, stage, mut timings, hook, watch.slots)
         } else { .None }
         let hook = HookCheck.Normal
         let hit = spare.is_some()
@@ -278,7 +278,7 @@ priv fn create(req: Request, args: Vec<str>, dirs: Vec<str>, watcher: std.sys.Si
             1
         },
     }
-    if status == 0 && watched is .Some(ref) { replenish(ref) }
+    if status == 0 && watched is .Some(watch) { replenish(watch.ref) }
     status
 }
 

@@ -29,12 +29,14 @@ priv fn available(slot: str, commit: str) -> bool needs { std.sys.Fs, std.os.Lib
 
 // Readers never wait for the writer lock. Claim exclusively, then validate
 // inside our own scratch directory. A rejected spare is discarded with it.
-priv fn claim(repo: Repo, outer: Stage, mut timings: Timer, hook: HookCheck)
+priv fn claim(repo: Repo, outer: Stage, mut timings: Timer, hook: HookCheck, slots: u64)
     -> Option<(Stage, Counts, HookCheck)> needs { Checkout } fails { Problem, std.sys.IoError } {
-    let slot = "${pool_dir(repo)}/slot-0"
-    if !available(slot, repo.commit) { return .None }
     let path = "${outer.dir}/claimed"
-    if (try publish(slot, path)).is_err() { return .None }
+    let claimed = for i in 0..slots {
+        let slot = "${pool_dir(repo)}/slot-$i"
+        if available(slot, repo.commit) && (try publish(slot, path)).is_ok() { break true }
+    } else { false }
+    if !claimed { return .None }
     mark(mut timings, "claim")
     if !owned_dir(path) { fail Problem { why: "invalid slot" } }
     let stage = stage_at(repo, path)
@@ -54,9 +56,9 @@ priv fn claim(repo: Repo, outer: Stage, mut timings: Timer, hook: HookCheck)
     .Some((stage, counts, checked))
 }
 
-priv fn take_spare(repo: Repo, outer: Stage, mut timings: Timer, hook: HookCheck)
+priv fn take_spare(repo: Repo, outer: Stage, mut timings: Timer, hook: HookCheck, slots: u64)
     -> Option<(Stage, Counts, HookCheck)> needs { Checkout } {
-    claim(repo, outer, mut timings, hook) catch {
+    claim(repo, outer, mut timings, hook, slots) catch {
         Problem { why } => { trace("discarding spare: $why"); .None },
         std.sys.IoError { kind, .. } => { trace("discarding spare: ${kind.message()}"); .None },
     }
@@ -105,8 +107,8 @@ priv fn replenish(watched: str) needs { std.sys.Env, std.sys.Process, std.sys.St
 }
 
 // Only writers use building-*/retired. Rename a stale slot out of the
-// reader's reach before removing it. Also reclaim the old multi-slot layout.
-priv fn prune(root: str, keep: Option<str>) needs { std.sys.Fs, std.sys.FsSys, std.os.Libc }
+// reader's reach before removing it. Leave unrecognized directories alone.
+priv fn prune(root: str, keep: Option<str>, slots: u64 = 0) needs { std.sys.Fs, std.sys.FsSys, std.os.Libc }
     fails { std.sys.IoError, Problem } {
     let retired = "$root/retired"
     for entry in std.sys.Fs.list(root)? {
@@ -114,9 +116,9 @@ priv fn prune(root: str, keep: Option<str>) needs { std.sys.Fs, std.sys.FsSys, s
         if entry.name.starts_with("building-") && owned_dir(path) { std.sys.Fs.remove_tree(path)? }
     }
     if owned_dir(retired) { std.sys.Fs.remove_tree(retired)? }
-    for i in 0..3 {
+    for i in 0..MAX_SLOTS {
         let slot = "$root/slot-$i"
-        if i == 0 && keep is .Some(commit) && available(slot, commit) { continue }
+        if i < slots && keep is .Some(commit) && available(slot, commit) { continue }
         if owned_dir(slot) {
             publish(slot, retired) catch {
                 e => {
@@ -135,17 +137,29 @@ priv fn prune(root: str, keep: Option<str>) needs { std.sys.Fs, std.sys.FsSys, s
 priv fn maintain(root: str, watched: str, watcher: std.sys.SignalWatcher)
     needs { Checkout } fails { Problem, std.sys.IoError, Cancelled } {
     let (repo, settings) = source()?
-    if root != pool_dir(repo) || !watches(root, settings, watched) {
+    let .Some(watch) = active_watch(root, settings) else {
+        fail Problem { why: "prewarming configuration changed" }
+    }
+    if root != pool_dir(repo) || watch.ref != watched {
         fail Problem { why: "prewarming configuration changed" }
     }
     let current_tip = branch_tip(watched)?
-    prune(root, current_tip)?
+    prune(root, current_tip, watch.slots)?
     let .Some(tip) = move current_tip else { fail Problem { why: "local branch $watched no longer exists" } }
-    let slot = "$root/slot-0"
-    if available(slot, tip) { return }
-    if std.sys.Fs.exists(slot)? { fail Problem { why: "unrecognized spare directory: $slot" } }
     let other_tip = repo.commit != tip
     repo.commit = move tip
+    // Build each missing spare from the requested commit. A waiting spare
+    // may have been modified, and is never a source for another slot.
+    for i in 0..watch.slots {
+        let slot = "$root/slot-$i"
+        if available(slot, repo.commit) { continue }
+        if std.sys.Fs.exists(slot)? { fail Problem { why: "unrecognized spare directory: $slot" } }
+        build_spare(repo, root, slot, watch, other_tip, watcher)?
+    }
+}
+
+priv fn build_spare(repo: Repo, root: str, slot: str, watch: Watch, other_tip: bool, watcher: std.sys.SignalWatcher)
+    needs { Checkout } fails { Problem, std.sys.IoError, Cancelled } {
     let (pid, nonce) = std.sys.Fs.temp_seed("building")
     let building = "$root/building-$pid-$nonce"
     make_private(building)?
@@ -155,8 +169,8 @@ priv fn maintain(root: str, watched: str, watcher: std.sys.SignalWatcher)
     let _ = prepare(repo, stage, watcher, mut timings, .Spare, other_tip)?
     check_signal(watcher)?
     let (current, setting) = source()?
-    if current.common != repo.common || !watches(root, setting, watched)
-        || branch_tip(watched)? != .Some(move repo.commit) {
+    if current.common != repo.common || !(active_watch(root, setting) is .Some(now) && now == watch)
+        || !(branch_tip(watch.ref)? is .Some(tip) && tip == repo.commit) {
         fail Problem { why: "branch or configuration changed during prewarming" }
     }
     publish(building, slot)?
@@ -165,7 +179,7 @@ priv fn maintain(root: str, watched: str, watcher: std.sys.SignalWatcher)
 priv fn refill(watched: str) -> u8 needs { Checkout } fails { Problem, std.sys.IoError } {
     let (repo, settings) = source()?
     let root = pool_dir(repo)
-    if !watches(root, settings, watched) { return 0 }
+    if !(active_watch(root, settings) is .Some(watch) && watch.ref == watched) { return 0 }
     let watcher = std.sys.Signals.open([.Int, .Hup, .Term])?
     defer watcher.close()?
     try {

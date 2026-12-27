@@ -74,14 +74,16 @@ With `--include`, Sap rechecks the start point after copying, even for `HEAD`. I
 ```sh
 git sap warm main                      # prepare one private checkout of local main
 git sap new -b fix/search --from main  # use it even while working on a different branch
-git sap cool                           # remove the hook and unused spare
+git sap cool                           # remove the hook and unused spares
 ```
 
 `warm` accepts any existing local branch and waits for initial preparation. It requires Git with named hook support (`git hook list`, introduced in [Git 2.54](https://github.com/git/git/blob/v2.54.0/Documentation/RelNotes/2.54.0.adoc)).
 
+For agents that start together, use `git sap warm main --slots 4`. Choose **1 to 4** spares; the default is one. Run `git sap cool` before changing the count or branch. Each slot costs a full checkout during initial preparation and after a branch update. Sap fills missing slots one at a time, independently, so an edit in one spare cannot be copied into another.
+
 ### When it saves time
 
-The benefit depends on what happens between checkouts. If you pull changes, review a diff and then start an agent, Sap can prepare the new commit while you read. If you run `git sap new` immediately after the pull, the spare may still be rebuilding. If three agents start at once, only one can claim the waiting spare. The others create their worktrees normally.
+The benefit depends on what happens between checkouts. If you pull changes, review a diff and then start an agent, Sap can prepare the new commit while you read. If you run `git sap new` immediately after the pull, the spare may still be rebuilding. Each ready slot serves one agent. Extra agents start ordinary checkouts immediately.
 
 In one local run on an M1 Pro with [Pulumi’s docs](https://github.com/pulumi/docs/tree/430261138aa08539cd598b9269bfe8f82fd49b78), an ordinary checkout took **1.52 s**. `warm` spent **1.49 s** preparing the spare. The next checkout took **0.24 s**. After a local commit, the background refresh took **3.85 s** and the next checkout took **0.28 s**.
 
@@ -107,7 +109,7 @@ The file checks use APFS identity, type, permissions, size, nanosecond modificat
 
 ### Turning it off
 
-`git sap cool` waits for any active refill, removes Sap’s local hook and discards unused private stages. It leaves registered worktrees and branches alone. Run it before changing the watched branch or moving the executable. Use `SAP_NO_POOL=1` to bypass prewarming for one invocation.
+`git sap cool` waits for any active refill, removes Sap’s local hook and discards unused private stages. It leaves registered worktrees and branches alone. Run it before changing the watched branch, changing the slot count or moving the executable. Use `SAP_NO_POOL=1` to bypass prewarming for one invocation.
 
 ## Safety limits
 

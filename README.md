@@ -77,7 +77,7 @@ Set `SAP_TRACE=1` to see how many files Sap cloned or why it fell back to Git.
 
 `--include` always copies from your current worktree, even when starting from another commit. Check for secrets and stale dependencies. Repeat the flag for more directories. If Sap can’t include them all, it stops before registration.
 
-**[Prewarming](docs/development.md#prewarming) is off by default.** With Git 2.54 or later, `git sap warm main` installs a local Git hook to keep one spare checkout of `main` ready. `git sap cool` removes the hook and spare.
+**[Prewarming](docs/development.md#prewarming) is off by default.** With Git 2.54 or later, `git sap warm main` installs a local Git hook to keep one spare checkout of `main` ready. For concurrent agents, `git sap warm main --slots 4` prepares four. `git sap cool` removes the hook and unused spares.
 
 Sap was inspired by [git-twig](https://github.com/leostera/git-twig).
 

@@ -29,27 +29,38 @@ priv fn branch_tip(ref: str) -> Option<str> needs { std.sys.Process } fails { Pr
     .Some(one_line(decode_lossy(move result.stdout))?)
 }
 
-// Both the named hook and the private opt-in record must match. A previous
-// automatic pool, a global hook or a late notification cannot opt a repo in.
-priv fn active_ref(root: str, settings: Warming) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+priv const MAX_SLOTS: u64 = 4
+
+priv fn slot_count(text: str) -> Option<u64> {
+    let n = std.num.parse_u64(text) ?? return .None
+    if n >= 1 && n <= MAX_SLOTS && text == "$n" { .Some(n) } else { .None }
+}
+
+@derive(std.Eq)
+priv struct Watch { ref: str, slots: u64 }
+
+// Both the named hook and the private opt-in record must match. Keep the
+// original two-line record for a single spare, including existing pools.
+priv fn active_watch(root: str, settings: Warming) -> Option<Watch> needs { std.sys.Fs, std.os.Libc } {
     let .Configured(command) = settings else { return .None }
     if !owned_dir(root) { return .None }
     let watch = small_text("$root/watch")
     let fields = watch.split_views("\n")
-    if fields.len() != 2 || !fields[0].starts_with("refs/heads/") || !fields[1].starts_with("/")
+    let slots = match fields.len() {
+        2 => 1u64,
+        3 => slot_count(fields[2])?,
+        _ => return .None,
+    }
+    if !fields[0].starts_with("refs/heads/") || !fields[1].starts_with("/")
         || hook_command(fields[0], fields[1]) != command { return .None }
-    .Some(fields[0].to_owned())
+    .Some(Watch { ref: fields[0].to_owned(), slots })
 }
 
-priv fn watches(root: str, settings: Warming, ref: str) -> bool needs { std.sys.Fs, std.os.Libc } {
-    active_ref(root, settings) is .Some(watched) && watched == ref
-}
-
-priv fn matching_branch(repo: Repo, settings: Warming) -> Option<str>
+priv fn matching_branch(repo: Repo, settings: Warming) -> Option<Watch>
     needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
-    let ref = active_ref(pool_dir(repo), settings)?
-    let tip = (branch_tip(ref) ?? .None)?
-    if tip == repo.commit { .Some(ref) } else { .None }
+    let watch = active_watch(pool_dir(repo), settings)?
+    let tip = (branch_tip(watch.ref) ?? .None)?
+    if tip == repo.commit { .Some(watch) } else { .None }
 }
 
 priv fn hook_entries(local: bool) -> str needs { std.sys.Process } fails { Problem, std.sys.IoError } {
@@ -75,14 +86,14 @@ priv enum HookCheck { Normal, Probe(str), Verified(std.sys.Stat) }
 // branch cannot advance the watched ref. Avoid launching our shell filter for
 // those transactions only when Git sees exactly our original hook. Another
 // hook could run nested Git commands that would inherit the -c override.
-priv fn registration_hook(args: Vec<str>, watched: Option<str>, settings: Warming) -> HookCheck {
-    let .Some(ref) = watched else { return .Normal }
+priv fn registration_hook(args: Vec<str>, watched: Option<Watch>, settings: Warming) -> HookCheck {
+    let .Some(watch) = watched else { return .Normal }
     let .Configured(command) = settings else { return .Normal }
     match args[0] {
         "-d" | "--detach" => {},
         "-b" => {
             let branch: view str = args[1]
-            if branch.contains("@{") || std.text.eq_ignore_ascii_case("refs/heads/$branch", ref) { return .Normal }
+            if branch.contains("@{") || std.text.eq_ignore_ascii_case("refs/heads/$branch", watch.ref) { return .Normal }
         },
         _ => return .Normal,
     }
@@ -148,31 +159,40 @@ priv fn remove_hook(required: bool) needs { std.sys.Process } fails { Problem, s
     if required { fail Problem { why: "hook.sap-prewarm changed; leaving it alone" } }
 }
 
-priv fn activate(root: str, ref: str, watcher: std.sys.SignalWatcher)
+priv fn activate(root: str, ref: str, slots: u64, watcher: std.sys.SignalWatcher)
     needs { Checkout } fails { Problem, std.sys.IoError, Cancelled } {
     let exe = std.sys.Process.self_path()?
     if !exe.starts_with("/") || exe.contains("\n") { fail Problem { why: "unsupported executable path" } }
     let command = hook_command(ref, exe)
+    let record = "$ref\n$exe"
+    if slots > 1 { record.push("\n$slots") }
     let entries = hook_entries(false)?
     if !entries.is_empty() {
-        if entries != hook_records(command) || hook_entries(true)? != entries || small_text("$root/watch") != "$ref\n$exe" {
-            fail Problem { why: "hook.sap-prewarm is already configured. Run git sap cool before changing branches." }
+        if entries != hook_records(command) || hook_entries(true)? != entries || small_text("$root/watch") != record {
+            fail Problem { why: "hook.sap-prewarm is already configured. Run git sap cool before changing branches or slots." }
         }
         maintain(root, ref, watcher)?
         return
     }
     // Install the command before the event so Git can never encounter a
     // half-installed hook. Undo our exact additions if preparation fails.
-    std.sys.Fs.write_atomic("$root/watch", "$ref\n$exe")?
+    std.sys.Fs.write_atomic("$root/watch", record)?
     errdefer { let _ = try std.sys.Fs.remove("$root/watch") }
     let _ = capture(git(["config", "--local", "--add", "hook.sap-prewarm.command", command.clone()]))?
     errdefer { let _: Option<()> = try unset_hook("command", command) }
     let _ = capture(git(["config", "--local", "--add", "hook.sap-prewarm.event", "reference-transaction"]))?
     errdefer { let _: Option<()> = try unset_hook("event", "reference-transaction") }
+    // A later slot can fail after an earlier one was published. Remove only
+    // unused Sap-owned spares from this activation, before undoing the hook.
+    errdefer {
+        if owned_dir(root) && small_text("$root/watch") == record {
+            let _: Option<()> = try prune(root, .None)
+        }
+    }
     maintain(root, ref, watcher)?
 }
 
-priv fn warm(branch: str) -> u8 needs { Checkout } fails { Problem, std.sys.IoError } {
+priv fn warm(branch: str, slots: u64 = 1) -> u8 needs { Checkout } fails { Problem, std.sys.IoError } {
     let ref = "refs/heads/$branch"
     if branch.is_empty() || branch.starts_with("-") || branch == "HEAD"
         || exit_code(output(git(["check-ref-format", ref.clone()]))?.status) != 0 || branch_tip(ref)?.is_none() {
@@ -191,9 +211,9 @@ priv fn warm(branch: str) -> u8 needs { Checkout } fails { Problem, std.sys.IoEr
         std.sys.Fs.with_lock("$root/worker.lock", .Exclusive) {
             if !owned_dir(root) { fail Problem { why: "pool changed while enabling prewarming" } }
             errdefer { if fresh { let _ = try remove_empty_pool(root) } }
-            activate(root, ref, watcher)?
+            activate(root, ref, slots, watcher)?
         }?
-        std.sys.Stdio.eprintln("sap: prewarming $branch. Run git sap cool to stop.")
+        std.sys.Stdio.eprintln("sap: prewarming $branch (slots: $slots). Run git sap cool to stop.")
         0
     } catch {
         Cancelled { code } => code,

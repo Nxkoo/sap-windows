@@ -8,8 +8,8 @@ git sap — Copy-on-write Git worktrees for Apple Silicon Macs
   git sap new [--detach] <path> [<start-point>] [--include <dir>]...
   git sap list [--porcelain] [-z]
   git sap remove [--force] <path>
-  git sap warm <branch>            # opt in: keep one spare for a local branch
-  git sap cool                     # remove Sap's hook and unused spare
+  git sap warm <branch> [--slots <n>]  # keep 1–4 spares for a local branch
+  git sap cool                         # remove Sap's hook and unused spares
 
   git sap new -b feature/auth        # creates ../<repo>-feature-auth
   git sap new -b fix/ui --from main  # creates ../<repo>-fix-ui from main
@@ -27,6 +27,7 @@ Check for secrets and stale dependencies before copying.
 
 Prewarming is off by default. `git sap warm main` prepares a spare now
 and adds a local Git hook to refresh it when main changes.
+Use --slots 4 for four simultaneous checkouts. Each spare costs a full preparation.
 
   SAP_TRACE=1     Show prewarming, clone counts or the reason for using Git.
   SAP_PROFILE=1   Show timings.
@@ -203,8 +204,12 @@ priv fn run() -> u8 needs { Checkout }
             0
         },
         ("warm", 1) => warm(words[0])?,
+        ("warm", 3) if words[1] == "--slots" => {
+            let .Some(slots) = slot_count(words[2]) else { fail Problem { why: "--slots expects 1 to 4" } }
+            warm(words[0], slots)?
+        },
         ("cool", 0) => cool()?,
-        ("warm" | "cool", _) => fail Problem { why: "usage: git sap warm <branch> | git sap cool" },
+        ("warm" | "cool", _) => fail Problem { why: "usage: git sap warm <branch> [--slots <n>] | git sap cool" },
         _ => {
             std.sys.Stdio.eprintln("sap: unknown command '$action'. Try git sap -h.")
             2
