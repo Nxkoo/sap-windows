@@ -91,6 +91,8 @@ After an update or a successful matching checkout, a [short-lived worker](../src
 
 When a spare supplies a detached worktree or a new, unrelated branch, Sap already schedules the refill itself. If Git lists only Sap’s original, unmodified reference hook, Sap skips that hook for the registration command alone. If another named or traditional reference hook is present, or either check fails, Git runs with its usual configuration. This preserves the settings seen by Git commands inside user hooks.
 
+Sap asks Git about hooks while it validates a claimed spare. With `--include`, it waits until copying finishes. Before registration, Sap discards the result if the repository’s config file changed or a traditional reference hook appeared. Keep Git configuration and hooks stable during creation: these checks cannot lock global or included configuration files.
+
 ### Storage and safety
 
 The private spare lives in `sap-pool-v1` under Git’s common directory, shared by linked worktrees. It has its own files and index and stays out of `git worktree list`. APFS shares unchanged file data; directory metadata, the index and files written by Git still cost space. A valid spare has no time limit. `new` can use it only when the requested commit, selected branch tip and spare all agree.

@@ -229,11 +229,16 @@ priv fn create(req: Request, args: Vec<str>, dirs: Vec<str>, watcher: std.sys.Si
     let (counts, mode) = {
         // Only preparation failures can discard the stage unconditionally.
         errdefer discard(stage)
-        let spare: Option<(Stage, Counts)> = if watched.is_some() { take_spare(repo, stage, mut timings) } else { .None }
+        let spare: Option<(Stage, Counts, HookCheck)> = if watched.is_some() {
+            let hook = if dirs.is_empty() { registration_hook(args, watched, warming) } else { HookCheck.Normal }
+            take_spare(repo, stage, mut timings, hook)
+        } else { .None }
+        let hook = HookCheck.Normal
         let hit = spare.is_some()
         let ready = match move spare {
-            .Some((claimed, counts)) => {
+            .Some((claimed, counts, probe)) => {
                 stage = move claimed
+                hook = move probe
                 counts
             },
             .None => {
@@ -245,8 +250,9 @@ priv fn create(req: Request, args: Vec<str>, dirs: Vec<str>, watcher: std.sys.Si
             check_signal(watcher)?
             include_dirs(repo, stage, dirs, dest, watcher)?
             mark(mut timings, "include")
+            // A long copy can outlive a hook change. Probe only afterwards.
+            if hit { hook = check_hooks(repo, registration_hook(args, watched, warming)) }
         }
-        let mode = if hit { spare_registration(args, watched, warming) } else { WorktreeMode.Register }
         // A fetch or commit can move the start point during a long copy.
         // Pass the original argument to Git for branch and upstream handling.
         if !dirs.is_empty() || req.start is .Revision(_) {
@@ -256,6 +262,7 @@ priv fn create(req: Request, args: Vec<str>, dirs: Vec<str>, watcher: std.sys.Si
             }
             mark(mut timings, "revision")
         }
+        let mode = registration_mode(repo, hook)
         check_signal(watcher)?
         (ready, mode)
     }

@@ -29,8 +29,8 @@ priv fn available(slot: str, commit: str) -> bool needs { std.sys.Fs, std.os.Lib
 
 // Readers never wait for the writer lock. Claim exclusively, then validate
 // inside our own scratch directory. A rejected spare is discarded with it.
-priv fn claim(repo: Repo, outer: Stage, mut timings: Timer)
-    -> Option<(Stage, Counts)> needs { Checkout } fails { Problem, std.sys.IoError } {
+priv fn claim(repo: Repo, outer: Stage, mut timings: Timer, hook: HookCheck)
+    -> Option<(Stage, Counts, HookCheck)> needs { Checkout } fails { Problem, std.sys.IoError } {
     let slot = "${pool_dir(repo)}/slot-0"
     if !available(slot, repo.commit) { return .None }
     let path = "${outer.dir}/claimed"
@@ -40,17 +40,23 @@ priv fn claim(repo: Repo, outer: Stage, mut timings: Timer)
     let stage = stage_at(repo, path)
     let probe = "${outer.dir}/permissions"
     std.sys.Fs.create_dir(probe)?
-    let counts = validate_spare(repo, stage, std.sys.Fs.stat(probe)?.mode & 0o777)?
+    let mask = std.sys.Fs.stat(probe)?.mode & 0o777
+    // Both probes are read-only. Only a fully validated spare can return
+    // a registration override; a miss always uses Git's normal hook config.
+    let (counts, checked) = all {
+        validate_spare(repo, stage, mask)?,
+        check_hooks(repo, hook),
+    }
     mark(mut timings, "validate")
     trace("prewarmed checkout")
     // Installation uses the claimed tree and index, then discards the outer dir.
     stage.dir = outer.dir.clone()
-    .Some((stage, counts))
+    .Some((stage, counts, checked))
 }
 
-priv fn take_spare(repo: Repo, outer: Stage, mut timings: Timer)
-    -> Option<(Stage, Counts)> needs { Checkout } {
-    claim(repo, outer, mut timings) catch {
+priv fn take_spare(repo: Repo, outer: Stage, mut timings: Timer, hook: HookCheck)
+    -> Option<(Stage, Counts, HookCheck)> needs { Checkout } {
+    claim(repo, outer, mut timings, hook) catch {
         Problem { why } => { trace("discarding spare: $why"); .None },
         std.sys.IoError { kind, .. } => { trace("discarding spare: ${kind.message()}"); .None },
     }
