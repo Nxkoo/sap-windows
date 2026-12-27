@@ -1,0 +1,102 @@
+namespace tools
+
+test "discovery rejects a watch deleted while resolving the requested commit" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("sap-tip-discovery-")?
+        defer tmp.close()?
+        let r = seed(tmp.path())?
+        let _ = r.git(["branch", "watch"])?
+        let pool = warm(r, "watch")?
+        let slot = "$pool/slot-0"
+        let before = std.sys.Fs.stat(slot)?.file_id()
+        // Keep HEAD unchanged. Suppress the notification so a background
+        // prune cannot mask a stale foreground decision.
+        let body = r#"case " $* " in
+    *" -C . rev-parse "*)
+        "$REAL_GIT" "$@"
+        "$REAL_GIT" -c hook.sap-prewarm.enabled=false update-ref -d refs/heads/watch
+        exit 0 ;;
+esac"#
+        let out = intercept(r, tmp.path(), body)?
+        if out.stderr.contains("pool worker") { wait_for_workers(out.stderr)? }
+        assert out.status is .Code { code: 0 }
+        assert r.git(["branch", "--list", "watch"])?.is_empty()
+        assert !out.stderr.contains("prewarmed checkout") && !out.stderr.contains("pool worker")
+        assert std.sys.Fs.stat(slot)?.file_id() == before
+        assert r.at(tmp.join("wt")?).rev()? == r.rev()?
+    }
+}
+
+test "discovery keeps an included hook command changed after reading checkout config" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("sap-hook-include-")?
+        defer tmp.close()?
+        let r = seed(tmp.path())?
+        let _ = warm(r)?
+        let extra = tmp.join("extra")?
+        let log = tmp.join("log")?
+        put(extra, "")?
+        put(log, "")?
+        let _ = r.git(["config", "--add", "include.path", extra.clone()])?
+        let config = text("${r.dir}/.git/config")?
+        r.env.insert("EXTRA", extra.clone())
+        r.env.insert("OBSERVED", log.clone())
+        let body = r#"case " $* " in
+    *" config --null --get-regexp "*)
+        if [ ! -s "$EXTRA" ]; then
+            "$REAL_GIT" "$@"
+            "$REAL_GIT" config --file "$EXTRA" hook.sap-prewarm.command 'cat >/dev/null; echo ran >> "$OBSERVED"; :'
+            exit 0
+        fi ;;
+esac"#
+        let out = intercept(r, tmp.path(), body, ["new", "--detach", "../wt"], .Refill)?
+        assert out.status is .Code { code: 0 } && out.stderr.contains("prewarmed checkout")
+        assert text(log)?.contains("ran")
+        assert text("${r.dir}/.git/config")? == config
+    }
+}
+
+test "discovery requires an existing commit before registering with include" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("sap-lost-start-")?
+        defer tmp.close()?
+        let r = seed(tmp.path())?
+        let _ = warm(r)?
+        std.sys.Fs.make_dir_all("${r.dir}/cache")?
+        let oid = r.rev()?
+        let saved = tmp.join("saved")?
+        let attempts = tmp.join("attempts")?
+        r.env.insert("OBJECT", "${r.dir}/.git/objects/${oid[0..2]}/${oid[2..oid.len()]}")
+        r.env.insert("SAVED", saved.clone())
+        r.env.insert("ATTEMPTS", attempts.clone())
+        let body = r#"case " $* " in
+    *" diff-index "*) "$REAL_GIT" "$@"; mv "$OBJECT" "$SAVED"; exit 0 ;;
+    *" worktree add "*) echo add >> "$ATTEMPTS" ;;
+esac"#
+        let args: Vec<str> = ["new", "-b", "trial", "--from", "main", "--include", "cache"]
+        let out = intercept(r, tmp.path(), body, move args)?
+        assert std.sys.Fs.exists(saved)? && !std.sys.Fs.exists(attempts)?
+        assert out.status is .Code { code: 1 } && out.stderr.contains("--include:")
+        assert r.git(["branch", "--list", "trial"])?.is_empty()
+        assert !std.sys.Fs.exists("${r.dir}-trial")?
+        assert matching("${r.dir}/.git", "sap-stage-")?.is_empty()
+    }
+}
+
+test "discovery stops installation if the commit disappears after registration" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("sap-lost-head-")?
+        defer tmp.close()?
+        let r = seed(tmp.path())?
+        let oid = r.rev()?
+        r.env.insert("OBJECT", "${r.dir}/.git/objects/${oid[0..2]}/${oid[2..oid.len()]}")
+        r.env.insert("SAVED", tmp.join("saved")?)
+        let log = after_registration(r, tmp.path(), r#"mv "$OBJECT" "$SAVED""#)?
+        assert log.contains("Inspect")
+        assert std.sys.Fs.exists(tmp.join("saved")?)?
+        assert std.sys.Fs.exists(tmp.join("wt/.git")?)? && !std.sys.Fs.exists(tmp.join("wt/keep")?)?
+        assert !std.sys.Fs.exists("${r.dir}/.git/worktrees/wt/index")?
+        let stages = matching("${r.dir}/.git", "sap-stage-")?
+        assert stages.len() == 1 && std.sys.Fs.exists("${stages[0]}/index")?
+    }
+}
