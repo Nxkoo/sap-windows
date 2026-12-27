@@ -1,0 +1,151 @@
+namespace sap
+
+// Two readers can observe the same ready name before either renames it.
+// Model one slot, two builds and one branch advance. A generation identifies
+// the directory itself; a replacement at the same path is a different spare.
+@derive(Copy, Eq, Hash)
+priv enum Slot { Empty, Building, Ready, Damaged }
+
+@derive(Copy, Eq, Hash)
+priv struct Claim { generation: u8, matches: bool, intact: bool }
+
+@derive(Copy, Eq, Hash)
+priv enum Reader { Idle, Observed(bool), Private(Claim), Accepted(Claim), Miss }
+
+@derive(Copy, Eq, Hash)
+priv struct PoolState {
+    enabled: bool = true,
+    advanced: bool = false,
+    slot: Slot = .Empty,
+    generation: u8 = 0,
+    built_after_advance: bool = false,
+    published_stale: bool = false,
+    readers: [Reader; 2] = [.Idle; 2],
+}
+
+@derive(Copy)
+priv enum PoolStep { Build, Publish, Advance, Damage, Cool, Observe(u64), Take(u64), Validate(u64) }
+
+@derive(Copy)
+priv enum Mutation { None, CopyInsteadOfRename, SkipTipCheck, TrustName, TrustContents }
+
+@derive(Copy)
+priv struct PoolModel { mutation: Mutation }
+
+impl verify.Named<PoolStep> for PoolModel {
+    fn action_name(_m: PoolModel, a: PoolStep) -> str {
+        match a {
+            .Build => "prepare replacement",
+            .Publish => "recheck tip and publish",
+            .Advance => "advance branch",
+            .Damage => "edit waiting spare",
+            .Cool => "cool pool",
+            .Observe(i) => "reader $i checks ready record",
+            .Take(i) => "reader $i claims directory",
+            .Validate(i) => "reader $i validates private stage",
+        }
+    }
+}
+
+priv fn held(reader: Reader) -> Option<u8> {
+    match reader {
+        .Private(c) => .Some(c.generation),
+        .Accepted(c) => .Some(c.generation),
+        _ => .None,
+    }
+}
+
+impl verify.Model<PoolState, PoolStep> for PoolModel {
+    fn init(_m: PoolModel, mut out: Vec<PoolState>) {
+        out.push(PoolState {})
+    }
+
+    fn actions(_m: PoolModel, s: PoolState, mut out: Vec<PoolStep>) {
+        if s.enabled {
+            if !s.advanced { out.push(.Advance) }
+            // Cooling and refilling take the same lock. Readers never take it.
+            if s.slot is .Building { out.push(.Publish) } else {
+                out.push(.Cool)
+                if s.generation < 2 && (s.slot is .Empty || s.built_after_advance != s.advanced) {
+                    out.push(.Build)
+                }
+            }
+            if s.slot is .Ready { out.push(.Damage) }
+        }
+        for i in 0..2 {
+            match s.readers[i] {
+                .Idle if (s.slot is .Ready || s.slot is .Damaged)
+                    && s.built_after_advance == s.advanced => out.push(.Observe(i)),
+                .Observed(_) => out.push(.Take(i)),
+                .Private(_) => out.push(.Validate(i)),
+                _ => {},
+            }
+        }
+    }
+
+    fn step(m: PoolModel, s: PoolState, a: PoolStep) -> Option<PoolState> {
+        let next = s
+        match a {
+            .Build => {
+                next.generation += 1
+                next.built_after_advance = s.advanced
+                next.slot = .Building
+            },
+            .Publish => {
+                let stale = s.built_after_advance != s.advanced
+                next.slot = if stale && !(m.mutation is .SkipTipCheck) { .Empty } else { .Ready }
+                next.published_stale = stale && next.slot is .Ready
+            },
+            .Advance => next.advanced = true,
+            .Damage => next.slot = .Damaged,
+            .Cool => { next.enabled = false; next.slot = .Empty },
+            .Observe(i) => next.readers[i] = .Observed(s.advanced),
+            .Take(i) => {
+                let .Observed(requested) = s.readers[i] else { return .None }
+                if s.slot is .Ready || s.slot is .Damaged {
+                    next.readers[i] = .Private(Claim {
+                        generation: s.generation, matches: requested == s.built_after_advance,
+                        intact: s.slot is .Ready,
+                    })
+                    if !(m.mutation is .CopyInsteadOfRename) { next.slot = .Empty }
+                } else { next.readers[i] = .Miss }
+            },
+            .Validate(i) => {
+                let .Private(c) = s.readers[i] else { return .None }
+                let ok = (c.matches || m.mutation is .TrustName) && (c.intact || m.mutation is .TrustContents)
+                next.readers[i] = if ok { .Accepted(c) } else { .Miss }
+            },
+        }
+        .Some(next)
+    }
+
+    fn check(_m: PoolModel, s: PoolState, mut broken: Vec<verify.FailureId>) {
+        if s.published_stale { broken.push(verify.FailureId.invariant("publish", .Custom("stale build"))) }
+        if held(s.readers[0]) is .Some(id) && held(s.readers[1]) == .Some(id) {
+            broken.push(verify.FailureId.invariant("claim", .Custom("double claim")))
+        }
+        for reader in s.readers {
+            if reader is .Accepted(c) {
+                if !c.matches { broken.push(verify.FailureId.invariant("validate", .Custom("wrong commit"))) }
+                if !c.intact { broken.push(verify.FailureId.invariant("validate", .Custom("damaged tree"))) }
+            }
+        }
+    }
+}
+
+test "prewarm publication, exclusive claim and validation survive racing readers" {
+    let safe = verify.spec<PoolModel, PoolState, PoolStep>(PoolModel { mutation: .None })
+    let _ = safe.explore(.{ name: "prewarm" })
+    safe.campaign(name: "prewarm", trials: 32, max_steps: 16)
+    for (mutation, op, reason) in [
+        (Mutation.CopyInsteadOfRename, "claim", "double claim"),
+        (.SkipTipCheck, "publish", "stale build"),
+        (.TrustName, "validate", "wrong commit"),
+        (.TrustContents, "validate", "damaged tree"),
+    ] {
+        let mutant = verify.spec<PoolModel, PoolState, PoolStep>(PoolModel { mutation })
+        let result = mutant.try_explore(.{ name: reason.clone() })
+        verify.breaks(reason, result.verdict,
+            op: .Some(op.clone()), kind: .Some(.Custom(reason.clone()))).assert_caught()
+    }
+}
