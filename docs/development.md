@@ -95,7 +95,7 @@ The private spare lives in `sap-pool-v1` under Git’s common directory, shared 
 
 `new` claims a matching spare by exclusive rename into its private stage. Sap checks the directory, current umask and saved index fingerprint. It then [runs three checks concurrently](../src/prewarm/spare.blood): compare the checkout attributes with those saved at preparation, ask Git to compare the index with the requested commit, and inspect every file and ancestor. Local attributes and replacement refs can change even when the branch tip stays put.
 
-The file checks use APFS identity, type, permissions, size, nanosecond modification and change times, and link counts. This catches extra entries even in ignored directories. The checks rely on private storage in a trusted local repository; they don’t rehash each file’s contents. A missing or rejected spare takes the ordinary preparation path. Registration and installation use the same safeguards either way.
+The file checks use APFS identity, type, permissions, size, nanosecond modification and change times, and link counts. This catches extra entries even in ignored directories. For 512 or more paths, Sap splits the sorted index into up to four ranges and combines their metadata in index order. This produces the same fingerprint as the single pass used during preparation. The checks rely on private storage in a trusted local repository; they don’t rehash each file’s contents. A missing or rejected spare takes the ordinary preparation path. Registration and installation use the same safeguards either way.
 
 ### Turning it off
 

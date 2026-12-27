@@ -102,6 +102,40 @@ test "a damaged spare cannot transfer edits, extras, ignored files or attributes
     }
 }
 
+test "parallel spare checks agree with the serial seal across shared directory prefixes" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("sap-ranges-")?
+        defer tmp.close()?
+        let r = seed(tmp.path(), "sha256")?
+        let nested = "dir/long shared prefix/λ"
+        // Every range boundary falls inside the same directory. Sibling
+        // names also share bytes that aren't complete UTF-8 characters.
+        for name in ["λ", "μ"] { std.sys.Fs.make_dir_all("${r.dir}/dir/long shared prefix/$name")? }
+        for i in 0..517 { put("${r.dir}/$nested/file-$i", "ok\n")? }
+        put("${r.dir}/dir/long shared prefix/μ/last", "ok\n")?
+        r.commit()?
+        let pool = warm(r)?
+        let tree = "$pool/slot-0/tree"
+        for width in ["1", "2", "4"] {
+            r.env.insert("BLOOD_THREADS", width.clone())
+            let log = r.native(["-d", "../hit-$width"])?
+            wait_for_workers(log)?
+            assert log.contains("prewarmed checkout")
+            assert contents(tmp.join("hit-$width")?)? == contents(r.dir)?
+        }
+        put("$tree/$nested/file-99", "no\n")?
+        let changed = r.native(["-d", "../changed"])?
+        wait_for_workers(changed)?
+        assert changed.contains("changed spare contents")
+        assert text(tmp.join("changed/$nested/file-99")?)? == "ok\n"
+        std.sys.Fs.make_dir_all("$tree/$nested/cache")?
+        let extra = r.native(["-d", "../extra"])?
+        wait_for_workers(extra)?
+        assert extra.contains("extra spare entries")
+        assert !std.sys.Fs.exists(tmp.join("extra/$nested/cache")?)?
+    }
+}
+
 test "a replacement ref can invalidate a spare without moving the watched branch" {
     provide { std.sys.Host, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sap-replace-")?

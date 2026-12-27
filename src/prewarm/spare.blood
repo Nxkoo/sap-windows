@@ -27,36 +27,69 @@ priv fn stamp(path: str, kind: std.sys.FileKind, mut data: std.bytes.Bytes) -> u
     links
 }
 
-// Walk the index in order, checking parents before descending. APFS counts
-// every child in a directory's link count, including ignored and empty ones.
-// The index accounts for every expected child, so an extra entry is a miss.
-priv fn tree_stamp(stage: Stage, entries: Vec<Entry>) -> str
+priv struct StampRange { data: Vec<u8>, children: u64, dirs: u64 }
+
+// Git sorts the index by path, so each directory's children are contiguous.
+// Check every ancestor before descending, including at a range boundary.
+// Only the first range to encounter a directory emits its stamp.
+priv fn stamp_range(stage: Stage, entries: Vec<Entry>, start: u64, end: u64) -> StampRange
     needs { std.os.Libc } fails { Problem } {
-    let data = std.bytes.Bytes.new()
-    let _ = stamp(stage.index, .File, mut data)?
-    let children = stamp(stage.tree, .Dir, mut data)? - 2
-    let dirs: Set<str> = Set.new()
-    for entry in entries {
-        let path: view str = entry.path
+    let data = std.bytes.Bytes.with_capacity((end - start) * 42)
+    let repeated = std.bytes.Bytes.new()
+    let children = 0u64
+    let dirs = 0u64
+    for n in start..end {
+        let path: view str = entries[n].path
         let bytes: [u8] = path
-        for i in 0..bytes.len() {
+        let shared = if n == 0 { 0u64 } else { std.bytes.common_prefix_len(entries[n - 1].path, bytes) }
+        let first = if n == start { 0u64 } else { shared }
+        for i in first..bytes.len() {
             if bytes[i] != '/' { continue }
             let dir = path[0..i]
-            if dirs.insert_str_view(dir) {
+            if i < shared {
+                let _ = stamp("${stage.tree}/$dir", .Dir, mut repeated)?
+            } else {
                 children += stamp("${stage.tree}/$dir", .Dir, mut data)? - 2
+                dirs += 1
             }
         }
-        let kind: std.sys.FileKind = if entry.mode == 0 { .Symlink } else { .File }
+        let kind: std.sys.FileKind = if entries[n].mode == 0 { .Symlink } else { .File }
         let _ = stamp("${stage.tree}/$path", kind, mut data)?
     }
-    if children != entries.len() + dirs.len() { fail Problem { why: "extra spare entries" } }
-    fingerprint(data)
+    StampRange { data: data.into_vec(), children, dirs }
+}
+
+// Seal in one pass. On a large claim, overlap up to four ranges with Git.
+// par_map returns index order, preserving the existing on-disk fingerprint.
+priv fn tree_stamp(stage: Stage, entries: Vec<Entry>, parallel: bool) -> str
+    needs { std.os.Libc, std.tasks.Tasks } fails { Problem } {
+    let header = std.bytes.Bytes.new()
+    let _ = stamp(stage.index, .File, mut header)?
+    let children = stamp(stage.tree, .Dir, mut header)? - 2
+    let hash = std.crypto.Sha256.new()
+    hash.update(header)
+    let dirs = 0u64
+    let count = if parallel && entries.len() >= 512 { std.num.min(4u64, std.tasks.Tasks.width()) } else { 1u64 }
+    let ranges = [n for n in 0..count]
+    let results = std.tasks.par_map(ranges.view_of()) { n =>
+        try stamp_range(stage, entries, entries.len() * n / count, entries.len() * (n + 1) / count)
+    }
+    for result in move results {
+        let part = result?
+        hash.update(part.data)
+        children += part.children
+        dirs += part.dirs
+    }
+    // APFS counts every child in a directory's link count, even ignored files
+    // and empty directories. Account for all of them before accepting a hit.
+    if children != entries.len() + dirs { fail Problem { why: "extra spare entries" } }
+    std.enc.hex_32(hash.finish())
 }
 
 priv fn seal(repo: Repo, stage: Stage, entries: Vec<Entry>, attrs: str, counts: Counts)
-    needs { std.sys.Fs, std.os.Libc } fails { Problem, std.sys.IoError } {
+    needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { Problem, std.sys.IoError } {
     let index = fingerprint(std.sys.Fs.read(stage.index)?)
-    let tree = tree_stamp(stage, entries)?
+    let tree = tree_stamp(stage, entries, false)?
     let header = "${repo.commit} ${counts.shared} ${counts.total} ${counts.bulk}"
     std.sys.Fs.write_atomic("${stage.dir}/ready", "$header $index $tree ${fingerprint(attrs)}")?
 }
@@ -85,7 +118,7 @@ priv fn validate_spare(repo: Repo, stage: Stage, mask: u16) -> Counts
     // Both Git commands read the verified index. Attributes and replacement
     // refs can change while the spare waits, even at the same commit ID.
     let (tree, attrs, _) = all {
-        tree_stamp(stage, entries)?,
+        tree_stamp(stage, entries, true)?,
         attributes(stage, entries)?,
         capture(staged(stage, ["diff-index", "--quiet", "--cached", repo.commit.clone(), "--"]))?,
     }
