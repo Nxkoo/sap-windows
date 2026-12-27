@@ -81,9 +81,23 @@ priv fn source(start: Start = .Head) -> (Repo, Warming)
     (repo, warming)
 }
 
-priv fn preflight(req: Request) -> (Repo, Warming)
-    needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.tasks.Tasks } fails { Problem, std.sys.IoError } {
-    let (repo, warming) = source(req.start)?
+// Preserve a failed inspection until after the shortcut's path checks. A
+// transient error must still delegate to Git, or stop when using --include.
+priv enum Discovery { Pending, Ready(Repo, Warming), Failed(str) }
+
+priv fn discover_shortcut(revision: Option<str>) -> Discovery
+    needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
+    if enabled("SAP_NO_CLONE") { return .Pending }
+    let start: Start = if revision is .Some(rev) { start_point(rev) ?? return .Pending } else { .Head }
+    let (repo, warming) = source(start) catch {
+        Problem { why } => return .Failed(why),
+        std.sys.IoError { path, kind } => return .Failed("$path: ${kind.message()}"),
+    }
+    .Ready(repo, warming)
+}
+
+priv fn preflight(req: Request, repo: Repo) -> str
+    needs { std.sys.Process, std.sys.Fs } fails { Problem, std.sys.IoError } {
     if std.sys.Fs.exists(req.path)? { fail Problem { why: "destination exists" } }
     let destination = std.sys.Fs.resolve(req.path)?
     let parent = std.path.parent_view(destination) ?? "/"
@@ -95,7 +109,7 @@ priv fn preflight(req: Request) -> (Repo, Warming)
         let branch = output(git(["show-ref", "--verify", "--quiet", "refs/heads/$name"]))?
         if exit_code(branch.status) != 1 { fail Problem { why: "existing or ambiguous branch" } }
     }
-    (repo, warming)
+    destination
 }
 
 priv fn scratch(repo: Repo) -> Stage needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
@@ -198,12 +212,17 @@ priv fn registered(repo: Repo, stage: Stage, dest: str, args: Vec<str>, mode: Wo
     0
 }
 
-priv fn create(req: Request, args: Vec<str>, dirs: Vec<str>, watcher: std.sys.SignalWatcher)
+priv fn create(req: Request, args: Vec<str>, dirs: Vec<str>, watcher: std.sys.SignalWatcher,
+               move found: Discovery, started: Timer)
     -> u8 needs { Checkout }
     fails { std.sys.IoError, Problem, Cancelled } {
-    let timings = timer(enabled("SAP_PROFILE"))
-    let (repo, warming) = preflight(req)?
-    let dest = std.sys.Fs.resolve(req.path)?
+    let timings = started
+    let (repo, warming) = match move found {
+        .Pending => source(req.start)?,
+        .Ready(repo, warming) => (repo, warming),
+        .Failed(why) => fail Problem { why },
+    }
+    let dest = preflight(req, repo)?
     let watched = matching_branch(repo, warming)
     let stage = scratch(repo)?
     mark(mut timings, "preflight")
@@ -256,13 +275,13 @@ priv fn create(req: Request, args: Vec<str>, dirs: Vec<str>, watcher: std.sys.Si
     status
 }
 
-priv fn attempt(req: Request, args: Vec<str>, dirs: Vec<str>)
+priv fn attempt(req: Request, args: Vec<str>, dirs: Vec<str>, move found: Discovery, timings: Timer)
     -> Option<u8> needs { Checkout }
     fails { std.sys.IoError, Problem } {
     let watcher = std.sys.Signals.open([.Int, .Hup, .Term])?
     defer watcher.close()?
     let outcome: Option<u8> = try {
-        .Some(create(req, args, dirs, watcher)?)
+        .Some(create(req, args, dirs, watcher, move found, timings)?)
     } catch {
         Cancelled { code } => return .Some(code),
         Problem { why } => {
