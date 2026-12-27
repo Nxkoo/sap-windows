@@ -4,7 +4,7 @@ priv struct Fault { priv why: str }
 
 // Keep Git's identity and configuration local to each child. Put the candidate
 // first on PATH and fail if it is missing, even if Sap is installed globally.
-// Blood 0.0.23 requires a public receiver for method calls across files.
+// Blood requires a public receiver for method calls across files.
 pub struct Run {
     priv dir: str
     priv env: Map<str, str>
