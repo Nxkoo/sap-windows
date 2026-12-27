@@ -173,7 +173,7 @@ priv fn run() -> u8 needs { Checkout }
             0
         },
         ("new" | "add", _) => add(move words)?,
-        ("list" | "remove", _) => worktree(action, words, false)?,
+        ("list" | "remove", _) => worktree(action, words)?,
         ("__notify", 1) => {
             replenish(words[0])
             0
@@ -222,7 +222,7 @@ priv fn add(move words: Vec<str>) -> u8 needs { Checkout } fails { std.sys.IoErr
     } else {
         trace("git worktree add (unsupported options or revision)")
     }
-    worktree("add", args, false)?
+    worktree("add", args)?
 }
 
 pub fn main() -> u8 {

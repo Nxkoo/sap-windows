@@ -69,6 +69,31 @@ priv fn hook_records(command: str) -> str {
     "hook.sap-prewarm.command\n$command\0hook.sap-prewarm.event\nreference-transaction\0"
 }
 
+// A hit already schedules its own refill. A detached HEAD or a new, unrelated
+// branch cannot advance the watched ref. Avoid launching our shell filter for
+// those transactions only when Git sees exactly our original hook. Another
+// hook could run nested Git commands that would inherit the -c override.
+priv fn spare_registration(args: Vec<str>, watched: Option<str>, settings: Warming) -> WorktreeMode
+    needs { std.sys.Process, std.tasks.Tasks } {
+    let .Some(ref) = watched else { return .Register }
+    let .Configured(command) = settings else { return .Register }
+    match args[0] {
+        "-d" | "--detach" => {},
+        "-b" => {
+            let branch: view str = args[1]
+            if branch.contains("@{") || std.text.eq_ignore_ascii_case("refs/heads/$branch", ref) { return .Register }
+        },
+        _ => return .Register,
+    }
+    let (hooks, config) = all {
+        capture(git(["hook", "list", "-z", "reference-transaction"]), true) ?? "",
+        hook_entries(false) ?? "",
+    }
+    if hooks == "sap-prewarm\0" && config == hook_records(command) {
+        .RegisterWithoutSapHook
+    } else { .Register }
+}
+
 // Probe support without writing anything. Older Git versions can accept
 // the config keys but silently ignore them.
 priv fn check_hook_support() needs { std.sys.Process } fails { Problem, std.sys.IoError } {

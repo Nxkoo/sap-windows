@@ -178,10 +178,11 @@ priv fn install(repo: Repo, stage: Stage, dest: str)
     publish(stage.index, index)?
 }
 
-priv fn registered(repo: Repo, stage: Stage, dest: str, args: Vec<str>, counts: Counts, mut timings: Timer)
+priv fn registered(repo: Repo, stage: Stage, dest: str, args: Vec<str>, mode: WorktreeMode,
+                   counts: Counts, mut timings: Timer)
     -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.FsSys }
     fails { std.sys.IoError, Problem } {
-    let status = worktree("add", args, true)?
+    let status = worktree("add", args, mode)?
     mark(mut timings, "register")
     if status != 0 {
         if std.sys.Fs.exists("$dest/.git")? {
@@ -206,10 +207,11 @@ priv fn create(req: Request, args: Vec<str>, dirs: Vec<str>, watcher: std.sys.Si
     let watched = matching_branch(repo, warming)
     let stage = scratch(repo)?
     mark(mut timings, "preflight")
-    let counts = {
+    let (counts, mode) = {
         // Only preparation failures can discard the stage unconditionally.
         errdefer discard(stage)
         let spare: Option<(Stage, Counts)> = if watched.is_some() { take_spare(repo, stage, mut timings) } else { .None }
+        let hit = spare.is_some()
         let ready = match move spare {
             .Some((claimed, counts)) => {
                 stage = move claimed
@@ -225,6 +227,7 @@ priv fn create(req: Request, args: Vec<str>, dirs: Vec<str>, watcher: std.sys.Si
             include_dirs(repo, stage, dirs, dest, watcher)?
             mark(mut timings, "include")
         }
+        let mode = if hit { spare_registration(args, watched, warming) } else { WorktreeMode.Register }
         // A fetch or commit can move the start point during a long copy.
         // Pass the original argument to Git for branch and upstream handling.
         if !dirs.is_empty() || req.start is .Revision(_) {
@@ -235,11 +238,11 @@ priv fn create(req: Request, args: Vec<str>, dirs: Vec<str>, watcher: std.sys.Si
             mark(mut timings, "revision")
         }
         check_signal(watcher)?
-        ready
+        (ready, mode)
     }
     // Handle every failure here. An error escaping this boundary would
     // allow a second `worktree add` against a possibly registered path.
-    let status = registered(repo, stage, dest, args, counts, mut timings) catch {
+    let status = registered(repo, stage, dest, args, mode, counts, mut timings) catch {
         Problem { why } => {
             std.sys.Stdio.eprintln("sap: $why. Inspect $dest and ${stage.dir} before retrying.")
             1

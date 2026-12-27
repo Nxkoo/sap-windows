@@ -27,9 +27,11 @@ priv fn intercept(r: Run, base: str, body: str, move args: Vec<str> = ["new", "-
 priv fn after_registration(r: Run, base: str, body: str) -> str
     needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.r#test.Asserts }
     fails { std.sys.IoError, std.os.Errno, Fault } {
-    let start = r#"if [ "$1" = worktree ] && [ "$2" = add ]; then
+    // A prewarmed registration can prefix the subcommand with a Git -c option.
+    let start = r#"case " $* " in
+    *" worktree add --no-checkout "*)
     "$REAL_GIT" "$@""#
-    let out = intercept(r, base, "$start\n$body\nexit 0\nfi")?
+    let out = intercept(r, base, "$start\n$body\nexit 0 ;;\nesac")?
     assert out.status is .Code
     assert !(out.status is .Code { code: 0 })
     out.stderr

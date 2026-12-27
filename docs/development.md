@@ -89,6 +89,8 @@ Sap checks for named hook support with `git hook list` (tested with Git 2.98.0).
 
 After an update or a successful matching checkout, a [short-lived worker](../src/prewarm/pool.blood) checks the latest local branch tip and prepares any missing replacement. It uses up to two Blood threads and exits when it finishes. If `main` changes again before you use the spare, the work spent preparing it goes to waste. Refills take a repository lock and recheck the branch before publishing. `new` never waits for the lock.
 
+When a spare supplies a detached worktree or a new, unrelated branch, Sap already schedules the refill itself. If Git lists only Sap’s original, unmodified reference hook, Sap skips that hook for the registration command alone. If another named or traditional reference hook is present, or either check fails, Git runs with its usual configuration. This preserves the settings seen by Git commands inside user hooks.
+
 ### Storage and safety
 
 The private spare lives in `sap-pool-v1` under Git’s common directory, shared by linked worktrees. It has its own files and index and stays out of `git worktree list`. APFS shares unchanged file data; directory metadata, the index and files written by Git still cost space. A valid spare has no time limit. `new` can use it only when the requested commit, selected branch tip and spare all agree.
