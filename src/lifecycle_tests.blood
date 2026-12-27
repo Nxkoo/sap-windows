@@ -20,6 +20,18 @@ priv enum Step { Register, Inspect, Interfere, Install, Fail }
 @derive(Copy)
 priv struct Lifecycle { exclusive: bool }
 
+impl verify.Named<Step> for Lifecycle {
+    fn action_name(_m: Lifecycle, a: Step) -> str {
+        match a {
+            .Register => "register worktree",
+            .Inspect => "inspect destination",
+            .Interfere => "competing writer creates file",
+            .Install => "install verified file",
+            .Fail => "abort",
+        }
+    }
+}
+
 impl verify.Model<State, Step> for Lifecycle {
     fn init(_m: Lifecycle, mut out: Vec<State>) {
         out.push(State {})
@@ -76,6 +88,9 @@ impl verify.Model<State, Step> for Lifecycle {
 test "exclusive install survives a racing writer; ordinary rename does not" {
     let safe = verify.spec<Lifecycle, State, Step>(Lifecycle { exclusive: true })
     let unsafe_rename = verify.spec<Lifecycle, State, Step>(Lifecycle { exclusive: false })
-    assert safe.try_explore(.{ name: "sap" }).verdict is .Proved
-    assert unsafe_rename.try_explore(.{ name: "control" }).verdict is .Violated
+    let _ = safe.explore(.{ name: "install" })
+    safe.campaign(name: "install", trials: 16, max_steps: 6)
+    let result = unsafe_rename.try_explore(.{ name: "ordinary rename" })
+    verify.breaks("ordinary rename", result.verdict,
+        op: .Some("install"), kind: .Some(.Custom("overwrite"))).assert_caught()
 }
