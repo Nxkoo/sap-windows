@@ -1,0 +1,192 @@
+namespace sap
+
+priv fn request_agrees(mut t: std.Tape) -> bool {
+    let count = t.uint_span(0, 5)
+    let words = [
+        "-b", "-d", "--detach", "--no-checkout", "-x", "",
+        "feature/x", "../wt", "main", "HEAD", "HEAD~1", "@", ":/subject", "-bad",
+    ]
+    let args: Vec<str> = []
+    for _ in 0..count { args.push(words[t.pick(words.len())].clone()) }
+    let index: u64 = match args.get_view(0) {
+        .Some("-b") => 2,
+        .Some("-d") | .Some("--detach") => 1,
+        _ => 0,
+    }
+    let shape = args.len() > index && args.len() <= index + 2
+        && !args[index].is_empty() && !args[index].starts_with("-")
+        && (index != 2 || (!args[1].is_empty() && !args[1].starts_with("-")))
+    let expected: Option<Start> = if !shape {
+        .None
+    } else if args.len() == index + 1 {
+        .Some(if index == 0 { .InferBranch } else { .Head })
+    } else {
+        let rev = args[index + 1]
+        if rev.is_empty() || rev == "@" || rev.starts_with("-") || rev.starts_with(":") {
+            .None
+        } else if rev == "HEAD" {
+            .Some(.Head)
+        } else {
+            .Some(.Revision(rev))
+        }
+    }
+    match (request(args), expected) {
+        (.None, .None) => true,
+        (.Some(req), .Some(start)) => {
+            let same = match (req.start, start) {
+                (.InferBranch, .InferBranch) | (.Head, .Head) => true,
+                (.Revision(a), .Revision(b)) => a == b,
+                _ => false,
+            }
+            req.path == args[index] && same
+        },
+        _ => false,
+    }
+}
+
+test "checkout requests accept only predictable worktree forms" {
+    verify.property(name: "requests") { mut t => request_agrees(mut t) }
+}
+
+@tag("fuzz")
+test "arbitrary checkout arguments classify without reading out of bounds" (seed: u64, mut t: std.Tape) {
+    assert request_agrees(mut t)
+}
+
+// Place each option as a unit between Git tokens: options before -b, between
+// the branch and path, or after positional arguments are all still options.
+priv fn options_round_trip(mut t: std.Tape) -> bool {
+    let branches = ["topic", "feature/auth", "x y", "λ"]
+    let paths = ["../wt", "new folder", "../a-long-λ"]
+    let revs = ["main", "HEAD~1", "origin/main", "λ"]
+    let branch = branches[t.pick(branches.len())]
+    let path = paths[t.pick(paths.len())]
+    let rev = revs[t.pick(revs.len())]
+    let shape = t.uint_span(0, 4)
+    let base: Vec<Vec<str>> = []
+    let from_rev: Option<str> = .None
+    let from_unit: Vec<Vec<str>> = []
+    match shape {
+        0 => {
+            base.push(["-b", branch.clone()])
+            if t.pick(2) == 0 {
+                if t.pick(2) == 0 {
+                    from_unit.push(["--from", rev.clone()])
+                } else {
+                    from_unit.push(["--from=$rev"])
+                }
+                from_rev = .Some(rev.clone())
+            }
+        },
+        1 => {
+            base.push(["-b", branch.clone()])
+            base.push([path.clone()])
+        },
+        2 => {
+            base.push(["-b", branch.clone()])
+            base.push([path.clone()])
+            base.push([rev.clone()])
+        },
+        3 => {
+            base.push(["--detach"])
+            base.push([path.clone()])
+            if t.pick(2) == 0 { base.push([rev.clone()]) }
+        },
+        _ => {
+            base.push([path.clone()])
+            if t.pick(2) == 0 { base.push([rev.clone()]) }
+        },
+    }
+
+    let pool = ["cache", "web/cache", "a/b", "node_modules", "x y", "λ"]
+    let dirs: Vec<str> = []
+    let includes: Vec<Vec<str>> = []
+    let wanted = t.uint_span(0, 4)
+    for _ in 0..wanted {
+        let name = pool[t.pick(pool.len())]
+        if dirs.contains(name) { continue }
+        dirs.push(name.clone())
+        let typed = if t.pick(2) == 0 { "$name/" } else { name.clone() }
+        if t.pick(2) == 0 {
+            includes.push(["--include", typed])
+        } else {
+            let option = "--include=$typed"
+            includes.push([option.clone()])
+        }
+    }
+    for unit in move from_unit { includes.push(move unit) }
+
+    let words: Vec<str> = []
+    let base_index = 0u64
+    let include_index = 0u64
+    while base_index < base.len() || include_index < includes.len() {
+        let take_include = include_index < includes.len()
+            && (base_index == base.len() || t.pick(2) == 0)
+        if take_include {
+            for word in includes[include_index] { words.push(word.clone()) }
+            include_index += 1
+        } else {
+            for word in base[base_index] { words.push(word.clone()) }
+            base_index += 1
+        }
+    }
+    let expected_args: Vec<str> = []
+    for unit in move base {
+        for word in move unit { expected_args.push(move word) }
+    }
+    let (args, selected, start) = split_options(words) ?? return false
+    args == expected_args && selected == dirs && start == from_rev
+}
+
+test "checkout options preserve Git tokens and normalize includes" {
+    verify.property(name: "options") { mut t => options_round_trip(mut t) }
+}
+
+@tag("fuzz")
+test "option splitting keeps values and positional arguments intact" (seed: u64, mut t: std.Tape) {
+    assert options_round_trip(mut t)
+}
+
+priv fn invalid_options(mut t: std.Tape) -> bool {
+    let bad = ["", "/", "/tmp", ".", "../src", "dir//a", "foo/.GIT/bar", ":!", "--detach", "cache//"]
+    let dir = bad[t.pick(bad.len())]
+    let typed = if t.pick(2) == 0 { dir.clone() } else { "$dir/foo" }
+    let option = "--include=$typed"
+    let include: Vec<str> = []
+    if t.pick(2) == 0 {
+        include.push("--include")
+        include.push(typed)
+    } else {
+        include.push(option.clone())
+    }
+    let cases: Vec<Vec<Vec<str>>> = [
+        [["--include"]],
+        [["--include="]],
+        [["-b", "demo"], include.clone()],
+        [include, ["-b", "demo"]],
+        [["--include", "cache"], ["--include", "cache/lib"]],
+        [["--include=cache/lib"], ["--include", "cache"]],
+        [["--from"]],
+        [["-b", "demo", "--from"]],
+        [["--from", "main"]],
+        [["-b", "demo", "main"], ["--from", "HEAD"]],
+        [["-b", "demo", "main", "--from=HEAD"]],
+        [["--detach", "main"], ["--from", "HEAD"]],
+        [["--from="], ["-b", "demo"]],
+        [["-b", "demo"], ["--from="]],
+    ]
+    let words: Vec<str> = []
+    for segment in cases[t.pick(cases.len())] {
+        for word in segment { words.push(word.clone()) }
+    }
+    (try split_options(words)).is_err()
+}
+
+test "malformed include, overlap and from placements are rejected" {
+    verify.property(name: "bad options") { mut t => invalid_options(mut t) }
+}
+
+@tag("fuzz")
+test "invalid option spellings fail without producing partial directories" (seed: u64, mut t: std.Tape) {
+    assert invalid_options(mut t)
+}
