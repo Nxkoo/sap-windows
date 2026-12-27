@@ -86,6 +86,36 @@ test "relative links stay inside each individual include" {
     assert !stays_inside("../lib/../../outside", 1)
 }
 
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn check_link_budget(target: str, depth: u64) -> bool { stays_inside(target, depth) }
+
+priv fn link_agrees(mut t: std.Tape) -> bool {
+    let parts = ["", ".", "..", "..", "lib", "λ", "a//b", "a/../..", "...", "a\\b"]
+    let count = t.pick(16)
+    let target = ""
+    for i in 0..count {
+        if i != 0 { target.push("/") }
+        target.push(parts[t.pick(parts.len())])
+    }
+    let depth = t.pick(6)
+    t.show("target", target)
+    t.show("depth", depth)
+    // A relative base leaves any excess ".." visible after normalization.
+    let normalized = std.path.normalize("${std.text.repeat("d/", depth)}$target")
+    let inside = !target.is_empty() && !target.starts_with("/")
+        && normalized != ".." && !normalized.starts_with("../")
+    check_link_budget(target, depth) == inside
+}
+
+test "link depth checks agree with relative path normalization" {
+    verify.property(name: "links") { mut t => link_agrees(mut t) }
+}
+
+@tag("fuzz")
+test "relative links cannot climb above the include root" (seed: u64, mut t: std.Tape) {
+    assert link_agrees(mut t)
+}
+
 test "include detects file edits and directory additions after copying" {
     provide { std.sys.Host, std.os.Libc, std.sys.FsSys, Darwin } {
         let tmp = std.r#test.TempDir.with_prefix("sap-recheck-")?
@@ -229,6 +259,7 @@ test "path check rejects traversal at every component" (seed: u64) {
     assert !check_path_budget("nested/long-component-spanning-more-than-24-bytes/.GiT")
 }
 
+@tag("fuzz")
 test "path scanning agrees with checking each split component" (seed: u64, mut t: std.Tape) {
     let parts = ["", ".", "..", ".Git", ".gIT", ".gitignore", ".git ", "git", "a\\b", "λ", "文", "a\nb", "a/b"]
     let path = ""

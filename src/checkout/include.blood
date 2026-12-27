@@ -85,8 +85,10 @@ priv struct IncludedDir {
 priv fn stays_inside(target: str, depth: u64) -> bool {
     if target.is_empty() || target.starts_with("/") { return false }
     let level = depth
-    for part in target.split_views("/") {
-        match part {
+    let start = 0u64
+    loop {
+        let stop = target.find_from("/", start) ?? target.len()
+        match target[start..stop] {
             "" | "." => {},
             ".." => {
                 if level == 0 { return false }
@@ -94,8 +96,9 @@ priv fn stays_inside(target: str, depth: u64) -> bool {
             },
             _ => level += 1,
         }
+        if stop == target.len() { return true }
+        start = stop + 1
     }
-    true
 }
 
 priv fn included_file(dir: std.os.DirFd, path: str, name: str, expected: std.sys.Stat)
