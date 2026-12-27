@@ -190,6 +190,12 @@ test "only unconverted text can share after a raw comparison" {
     assert (try conversions("x\0eol\0lf")).is_err()
 }
 
+test "unset text overrides inherited LF regardless of attribute order" {
+    let p = conversions("a\0text\0unset\0a\0eol\0lf\0b\0eol\0lf\0b\0text\0unset\0c\0eol\0lf\0")?
+    assert p.text.len() == 1 && p.text.contains("c")
+    assert p.checkout.is_empty()
+}
+
 test "checkout settings require a recognized key and a single supported value" {
     for key in ["core.autocrlf", "core.sparsecheckout", "worktree.guessremote"] {
         assert check_config("$key\nFALSE\0")? is .Available
