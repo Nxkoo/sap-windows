@@ -189,7 +189,8 @@ priv fn build_spare(repo: Repo, root: str, slot: str, watch: Watch, other_tip: b
     let stage = stage_at(repo, building)
     errdefer discard(stage)
     let timings = timer(false)
-    let _ = prepare(repo, stage, watcher, mut timings, .Spare, other_tip)?
+    let prepared = prepare(repo, stage, watcher, mut timings, .Normal, other_tip)?
+    seal(repo, stage, prepared)?
     check_signal(watcher)?
     let (current, setting) = source()?
     if current.common != repo.common || !(active_watch(root, setting) is .Some(now) && now == watch)

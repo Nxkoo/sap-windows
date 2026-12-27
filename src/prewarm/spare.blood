@@ -86,12 +86,13 @@ priv fn tree_stamp(stage: Stage, entries: Vec<Entry>, parallel: bool) -> str
     std.enc.hex_32(hash.finish())
 }
 
-priv fn seal(repo: Repo, stage: Stage, entries: Vec<Entry>, attrs: str, counts: Counts)
+priv fn seal(repo: Repo, stage: Stage, prepared: Prepared)
     needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { Problem, std.sys.IoError } {
     let index = fingerprint(std.sys.Fs.read(stage.index)?)
-    let tree = tree_stamp(stage, entries, false)?
+    let tree = tree_stamp(stage, prepared.entries, false)?
+    let counts = prepared.counts
     let header = "${repo.commit} ${counts.shared} ${counts.total} ${counts.bulk}"
-    std.sys.Fs.write_atomic("${stage.dir}/ready", "$header $index $tree ${fingerprint(attrs)}")?
+    std.sys.Fs.write_atomic("${stage.dir}/ready", "$header $index $tree ${fingerprint(prepared.attrs)}")?
 }
 
 priv fn validate_spare(repo: Repo, stage: Stage, mask: u16) -> Counts
