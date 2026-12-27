@@ -1,5 +1,23 @@
 namespace tools
 
+test "a clean donor can have different line endings from the requested branch" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("sap-donor-eol-")?
+        defer tmp.close()?
+        let r = seed(tmp.path())?
+        let _ = r.git(["switch", "-qc", "windows"])?
+        put("${r.dir}/.gitattributes", "file text eol=crlf\n")?
+        r.commit()?
+        std.sys.Fs.remove("${r.dir}/file")?
+        let _ = r.git(["checkout-index", "-u", "--", "file"])?
+        assert r.git(["status", "--porcelain"])?.is_empty()
+        let _ = r.native(["-b", "topic", "../wt", "main"])?
+        assert text("${r.dir}/file")? == "one\r\n"
+        assert text(tmp.join("wt/file")?)? == "one\n"
+        compare(r, tmp.join("wt")?, "main")?
+    }
+}
+
 priv fn tag(r: Run, path: str) needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Fault } {
     let _ = execute(r.command("/usr/bin/xattr", ["-w", "com.example.sap", "private", path.clone()]))?
 }

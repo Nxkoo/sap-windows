@@ -88,6 +88,10 @@ test "discovery stops installation if the commit disappears after registration" 
         let tmp = std.r#test.TempDir.with_prefix("sap-lost-head-")?
         defer tmp.close()?
         let r = seed(tmp.path())?
+        // An unrelated pack cannot establish that the loose tip still exists.
+        let _ = r.git(["repack", "-ad"])?
+        assert !matching("${r.dir}/.git/objects/pack", "pack-")?.is_empty()
+        let _ = r.git(["commit", "--allow-empty", "-qm", "loose tip"])?
         let oid = r.rev()?
         r.env.insert("OBJECT", "${r.dir}/.git/objects/${oid[0..2]}/${oid[2..oid.len()]}")
         r.env.insert("SAVED", tmp.join("saved")?)
@@ -98,5 +102,51 @@ test "discovery stops installation if the commit disappears after registration" 
         assert !std.sys.Fs.exists("${r.dir}/.git/worktrees/wt/index")?
         let stages = matching("${r.dir}/.git", "sap-stage-")?
         assert stages.len() == 1 && std.sys.Fs.exists("${stages[0]}/index")?
+    }
+}
+
+test "a replacement after read-tree invalidates an ordinary checkout" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("sap-replace-tree-")?
+        defer tmp.close()?
+        let r = seed(tmp.path())?
+        let old = r.rev()?
+        put("${r.dir}/file", "two\n")?
+        r.commit()?
+        let tip = r.rev()?
+        r.env.insert("SOURCE", r.dir.clone())
+        r.env.insert("TIP", tip.clone())
+        r.env.insert("OLD", old.clone())
+        let body = r#"case " $* " in
+    *" read-tree "*)
+        "$REAL_GIT" "$@"
+        "$REAL_GIT" -C "$SOURCE" replace "$TIP" "$OLD"
+        exit 0 ;;
+esac"#
+        let out = intercept(r, tmp.path(), body)?
+        assert out.status is .Code { code: 0 }
+        assert r.rev()? == tip && r.rev("refs/replace/$tip")? == old
+        assert text(tmp.join("wt/file")?)? == "one\n"
+        assert r.at(tmp.join("wt")?).git(["status", "--porcelain"])?.is_empty()
+    }
+}
+
+test "a reference hook can create a second worktree during registration" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("sap-nested-hook-")?
+        defer tmp.close()?
+        let r = seed(tmp.path())?
+        r.env.insert("SOURCE", r.dir.clone())
+        script("${r.dir}/.git/hooks/reference-transaction", r#"cat >/dev/null
+if [ "$1" = committed ] && mkdir "$SOURCE/../once" 2>/dev/null; then
+    unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX
+    exec git -C "$SOURCE" sap new -d ../nested
+fi"#)?
+        let _ = r.native(["-b", "topic", "../wt", "main"])?
+        for dir in ["wt", "nested"] {
+            let wt = r.at(tmp.join(dir)?)
+            assert wt.rev()? == r.rev()?
+            assert wt.git(["status", "--porcelain"])?.is_empty()
+        }
     }
 }
