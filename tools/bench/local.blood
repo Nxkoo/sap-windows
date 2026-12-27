@@ -113,8 +113,8 @@ priv fn local_case(mut w: std.json.Writer, options: Local, r: Run, name: str, co
     let baseline = !options.baseline.is_empty()
     let before = src.clone()
     if baseline {
-        let path = src.env.get("PATH") ?? ""
-        let dir = std.path.parent(options.baseline) ?? ""
+        let path = src.env.get_view_str("PATH") ?? fail Fault { why: "missing PATH" }
+        let dir = std.path.parent_view(options.baseline) ?? fail Fault { why: LOCAL_USAGE.clone() }
         before.env.insert("PATH", "$dir:$path")
     }
     for i in 0..(options.count + 1) {

@@ -20,13 +20,13 @@ priv fn number(raw: str) -> u64 fails { Fault } {
 priv fn sap_trace(lines: Vec<str>) -> Trace fails { Fault } {
     let result = Trace { backend: .{ name: "apfs" } }
     for line in lines {
-        let fields = line.split(" ")
+        let fields = line.split_views(" ")
         if line.starts_with("sap: APFS: ") && fields.len() >= 10 {
             result.backend.counts.insert("verified", number(fields[2])?)
             result.backend.counts.insert("git_written", number(fields[4])?)
             result.backend.counts.insert("bulk_candidates", number(fields[9])?)
         } else if line.starts_with("sap: time ") && fields.len() == 5 {
-            result.phases.insert(fields[2].clone(), number(fields[3])?.to_f64() / 1000.0)
+            result.phases.insert(fields[2].to_owned(), number(fields[3])?.to_f64() / 1000.0)
         }
     }
     if result.backend.counts.is_empty() { fail Fault { why: "missing Sap checkout counts" } }
@@ -36,9 +36,9 @@ priv fn sap_trace(lines: Vec<str>) -> Trace fails { Fault } {
 priv fn twig_trace(lines: Vec<str>) -> Trace fails { Fault } {
     let result = Trace { backend: .{ name: "apfs" } }
     for line in lines {
-        let fields = line.split(" ")
+        let fields = line.split_views(" ")
         for i in 1..fields.len() {
-            let prev = fields[i - 1].clone()
+            let prev = fields[i - 1]
             match fields[i] {
                 "verified" => if i > 1 && fields[i-2] == "checkout:" {
                     result.backend.counts.insert("verified", number(prev)?)
@@ -51,8 +51,9 @@ priv fn twig_trace(lines: Vec<str>) -> Trace fails { Fault } {
                     result.backend.counts.insert("hash_workers", number(prev)?)
                 },
                 "snapshot" | "verification/repair" | "total" => if line.contains("raw verification/repair") && i + 1 < fields.len() {
-                    let value = fields[i+1].split("s")
-                    let seconds = std.num.parse_f64(value[0]) catch { _ => fail Fault { why: "invalid Twig timings: $line" } }
+                    let value = fields[i+1]
+                    let end = value.find("s") ?? value.len()
+                    let seconds = std.num.parse_f64(value[..end]) catch { _ => fail Fault { why: "invalid Twig timings: $line" } }
                     let key = match fields[i] { "snapshot" => "snapshot", "total" => "prepare", _ => "verify" }
                     result.phases.insert(key.clone(), seconds * 1000.0)
                 },
@@ -85,7 +86,7 @@ priv fn git_times(data: str) -> Map<str, Vec<Option<f64>>> fails { Fault, std.js
     let starts = Set.new<str>()
     let names = Map.new<str, str>()
     let times = Map.new<str, f64>()
-    for line in data.lines() {
+    for line in data.lines_views() {
         if line.is_empty() { continue }
         let event = std.json.Cursor.new(line)
         let sid = event.field("sid")?.as_str()?
@@ -99,13 +100,13 @@ priv fn git_times(data: str) -> Map<str, Vec<Option<f64>>> fails { Fault, std.js
     if starts.len() == 0 || starts.len() != names.len() { fail Fault { why: "incomplete Git Trace2 log" } }
     let commands = Map.new<str, Vec<Option<f64>>>()
     for sid in names.keys_view() {
-        let name = names.get(sid) ?? ""
+        let .Some(name) = names.get_view_str(sid) else { fail Fault { why: "missing Trace2 command" } }
         if !starts.contains(sid) || (!times.contains(sid) && name != "cat-file") {
             fail Fault { why: "incomplete Trace2 events for $name" }
         }
-        let i = commands.ensure(name.clone(), [])
+        let i = commands.ensure_str(name, [])
         let rows = commands.values_view_mut()
-        rows[i].push(times.get_cloned(sid))
+        rows[i].push(times.get_cloned_str(sid))
     }
     commands
 }

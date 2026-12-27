@@ -56,10 +56,12 @@ test "prewarming is opt-in, private and single use" {
         assert !hooks.stdout.contains("sap-prewarm")
         let _ = r.at("${r.dir}/dir").git(["sap", "warm", "main"])?
         let pool = warm(r)?
-        assert r.git(["hook", "list", "reference-transaction"])?.split("sap-prewarm").len() == 2
+        let hooks = r.git(["hook", "list", "reference-transaction"])?
+        assert hooks.split_views("sap-prewarm").len() == 2
         assert std.sys.Fs.stat(pool)?.mode & 0o777 == 0o700
         assert matching(pool, "slot-")?.len() == 1
-        assert r.git(["sap", "list", "--porcelain"])?.split("worktree ").len() == 3
+        let worktrees = r.git(["sap", "list", "--porcelain"])?
+        assert worktrees.split_views("worktree ").len() == 3
         let original = "${r.dir}-first"
         put("$original/file", "unfinished\n")?
         put("${r.dir}/file", "two\n")?

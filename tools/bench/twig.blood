@@ -96,11 +96,13 @@ priv fn combine(tool: str, logs: Vec<str>) -> Trace fails { Fault } {
         if next.backend != total.backend || next.phases.len() != total.phases.len() {
             fail Fault { why: "$tool: mixed checkout diagnostics" }
         }
-        for key in total.phases.keys_view() {
-            if !next.phases.contains(key) { fail Fault { why: "$tool: missing $key" } }
-        }
-        next.phases.for_each() { key, value =>
-            total.phases.insert(key.clone(), (total.phases.get(key) ?? 0.0) + value)
+        let keys = next.phases.keys_view()
+        let times = next.phases.values_view()
+        for k in 0..keys.len() {
+            let key = keys[k]
+            let j = total.phases.index_of_str_opt(key) ?? fail Fault { why: "$tool: unexpected $key" }
+            let values = total.phases.values_view_mut()
+            values[j] += times[k]
         }
     }
     let values = total.phases.values_view_mut()
@@ -258,8 +260,9 @@ priv fn twig_run(options: Comparison)
     let bin = "$dir/target/release"
     let exe = std.sys.Fs.stat("$bin/git-twig")?
     if !(exe.kind is .File) || exe.mode & 0o111 == 0 { fail Fault { why: "expected executable $bin/git-twig" } }
-    let path = cache.env.get("PATH") ?? ""
-    cache.env.insert("PATH", "$bin:$path")
+    let path = cache.env.get_view_str("PATH") ?? fail Fault { why: "missing PATH" }
+    let search = "$bin:$path"
+    cache.env.insert("PATH", move search)
     let meta = machine(cache)?
     meta.insert("twig_revision", TWIG.clone())
     meta.insert("twig_version", cache.git(["twig", "--version"])?.trim())

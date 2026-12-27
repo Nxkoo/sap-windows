@@ -13,8 +13,8 @@ priv fn wait_for_tip(r: Run, pool: str, branch: str = "main")
     let tip = r.rev("refs/heads/$branch")?
     let deadline = std.sys.Clock.now() + 10_000_000_000
     while std.sys.Clock.now() < deadline {
-        let ready = text("$pool/slot-0/ready") ?? ""
-        if ready.starts_with("$tip ") { return }
+        let ready: Option<str> = try text("$pool/slot-0/ready")
+        if ready is .Some(header) && header.starts_with("$tip ") { return }
         std.sys.Clock.sleep(std.time.millis(10))
     }
     fail Fault { why: "spare did not refresh to $tip" }
@@ -26,7 +26,7 @@ priv fn wait_for_workers(log: str)
     needs { std.sys.Process, std.sys.Clock } fails { Fault } {
     let prefix = "sap: pool worker "
     let found = false
-    for line in log.lines() {
+    for line in log.lines_views() {
         if !line.starts_with(prefix) { continue }
         let pid = std.num.parse_u64(line[prefix.len()..line.len()]) ?? 0
         if pid == 0 { fail Fault { why: "invalid worker: $line" } }

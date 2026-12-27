@@ -7,7 +7,7 @@ pub fn main() -> u8 {
             if args.contains("--help") || args.contains("-h") {
                 std.sys.Stdio.write_out("$LOCAL_USAGE\n$TWIG_USAGE\n")?
             } else if !args.is_empty() && args[0] == "twig" {
-                let _ = args.remove(0) ?? ""
+                let _ = args.try_remove(0)
                 twig_run(comparison(args)?)?
             } else {
                 local_run(args)?
