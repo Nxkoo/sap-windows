@@ -1,9 +1,27 @@
 namespace tools
 
+// Darwin sys/attr.h and sys/resource.h, macOS arm64.
+@repr(C) @derive(Copy)
+priv struct AttrList {
+    bitmapcount: u16 = 5, reserved: u16 = 0,
+    common: u32 = 0, volume: u32 = 0, directory: u32 = 0, file: u32 = 0,
+    forkattr: u32,
+}
+
+@repr(C) @derive(Copy)
+priv struct Timeval { seconds: i64 = 0, micros: i32 = 0 }
+
+@repr(C)
+priv struct ResourceUsage {
+    user: Timeval = Timeval {},
+    system: Timeval = Timeval {},
+    counters: [i64; 14] = [0; 14],
+}
+
 priv extern service Darwin {
-    fn getattrlist(path: std.ffi.CStr, @ptr attrs: [u32], mut data: [u8], options: u32)
+    fn getattrlist(path: std.ffi.CStr, attrs: AttrList, mut data: [u8], options: u32)
         -> i32 fails { std.os.Errno } = "getattrlist";
-    fn getrusage(who: i32, @ptr mut usage: [u64]) -> i32 fails { std.os.Errno } = "getrusage";
+    fn getrusage(who: i32, mut usage: ResourceUsage) -> i32 fails { std.os.Errno } = "getrusage";
 }
 
 @derive(Copy)
@@ -12,7 +30,8 @@ priv struct Allocation { bytes: u64, clone_id: u64 }
 // Darwin sys/attr.h: five attribute groups. FSOPT_ATTR_CMN_EXTENDED requests
 // ATTR_CMNEXT_PRIVATESIZE and ATTR_CMNEXT_CLONEID in the fork attribute group.
 priv fn allocation(path: str) -> Allocation needs { Darwin } fails { Fault } {
-    let attrs: [u32; 6] = [5, 0, 0, 0, 0, 0x008 | 0x100]
+    let attrs = AttrList { forkattr: 0x008 | 0x100 }
+    // The result is packed on four-byte boundaries, including both u64s.
     let data: [u8; 20] = [0; 20]
     provide { std.mem.Arena } {
         let name = std.ffi.CStr.from_str(path) catch {

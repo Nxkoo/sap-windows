@@ -3,17 +3,17 @@ namespace tools
 @derive(Copy)
 priv struct Cpu { user: u64, system: u64 }
 
-// Darwin arm64 struct rusage: two timevals followed by fourteen longs.
+priv fn micros(time: Timeval) -> u64 {
+    time.seconds.to_u64() * 1_000_000 + time.micros.to_u64()
+}
+
 // Only child CPU belongs to the command. Verification runs outside the timer.
 priv fn child_cpu() -> Cpu needs { Darwin } fails { Fault } {
-    let usage: [u64; 18] = [0; 18]
+    let usage = ResourceUsage {}
     let _ = Darwin.getrusage(-1, mut usage) catch {
         std.os.Errno { code } => fail Fault { why: "getrusage failed: errno $code" },
     }
-    Cpu {
-        user: usage[0] * 1_000_000 + (usage[1] & 0xffffffff),
-        system: usage[2] * 1_000_000 + (usage[3] & 0xffffffff),
-    }
+    Cpu { user: micros(usage.user), system: micros(usage.system) }
 }
 
 @derive(Copy)
