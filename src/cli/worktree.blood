@@ -123,11 +123,70 @@ priv fn finish_registration(stage: Stage, dest: str, status: u8, install_stage: 
     0
 }
 
+// Git publishes gitdir before writing commondir. Another add can discover
+// the half-written registration and fail after it has created the branch.
+// flock the common directory itself: all linked worktrees share its inode
+// and closing the descriptor releases the lock, even on process exit.
+priv fn registration_lock(common: str, watcher: std.sys.SignalWatcher)
+    -> (std.os.Fd, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Signals }
+    fails { std.sys.IoError, Cancelled } {
+    let fd = std.sys.Fs.open(common, .ReadNonBlockNoFollow)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd)?
+    let key = "SAP_REGISTERING_${st.dev}_${st.inode}"
+    let waiting = false
+    loop {
+        std.sys.Fs.lock(fd, .ExclusiveNonBlocking) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                if !waiting {
+                    // A synchronous reference hook can itself run `git sap new`.
+                    // Its parent is waiting for it and already holds this lock.
+                    if std.sys.Env.var(key) is .Some(owner) {
+                        let pid = std.num.parse_u64(owner) ?? 0
+                        if pid != 0 && (try std.sys.Process.kill(pid, 0)).is_ok() { break }
+                    }
+                    trace("waiting for worktree registration")
+                    waiting = true
+                }
+                if std.sys.Signals.wait(watcher, .Some(5_000_000))? is .Some(signal) {
+                    fail Cancelled { code: 128 + signal.number().to_u8() }
+                }
+                continue
+            },
+            _ => ?,
+        }
+        break
+    }
+    check_signal(watcher)?
+    (move fd, move key)
+}
+
+// A delegated checkout still registers a worktree. Outside a repository,
+// preserve Git's own diagnostics and exit code.
+priv fn delegated_add(args: Vec<str>) -> u8 needs { Checkout } fails { std.sys.IoError } {
+    let common = capture(git(["rev-parse", "--path-format=absolute", "--git-common-dir"])) ?? return worktree("add", args)?
+    let path = one_line(common) ?? return worktree("add", args)?
+    let (fd, key) = {
+        let watcher = std.sys.Signals.open([.Int, .Hup, .Term])?
+        defer { let _ = try watcher.close() }
+        registration_lock(path, watcher) catch {
+            Cancelled { code } => return code,
+            _ => ?,
+        }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    worktree("add", args, .Normal, key)?
+}
+
 priv fn registered(repo: Repo, stage: Stage, dest: str, args: Vec<str>, mode: WorktreeMode,
+                   move lock: std.os.Fd, key: str,
                    counts: Counts, mut timings: Timer)
     -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, StageFs }
     fails { std.sys.IoError, Problem } {
-    let status = worktree("add", args, mode)?
+    let status = {
+        defer std.sys.Fs.close_quiet(move lock)
+        worktree("add", args, mode, key)?
+    }
     mark(mut timings, "register")
     let code = finish_registration(stage, dest, status) { install(repo, stage, dest)? }?
     if code != 0 { return code }
@@ -150,7 +209,7 @@ priv fn create(req: Request, args: Vec<str>, dirs: Vec<str>, watcher: std.sys.Si
     let watched = matching_branch(repo, warming)
     let stage = scratch(repo)?
     mark(mut timings, "preflight")
-    let (counts, mode) = {
+    let (counts, mode, lock, key) = {
         // Only preparation failures can discard the stage unconditionally.
         errdefer discard(stage)
         let spare: Option<(Stage, Counts, HookCheck)> = if watched is .Some(watch) {
@@ -177,7 +236,10 @@ priv fn create(req: Request, args: Vec<str>, dirs: Vec<str>, watcher: std.sys.Si
             // A long copy can outlive a hook change. Probe only afterwards.
             if hit { hook = check_hooks(repo, registration_hook(args, watched, warming)) }
         }
-        // A fetch or commit can move the start point during a long copy.
+        // Wait only after cloning. Recheck the revision and hook decision
+        // under the lock: a fetch or commit can also happen while we wait.
+        let (fd, key) = registration_lock(repo.common, watcher)?
+        errdefer std.sys.Fs.close_quiet(move fd)
         // Pass the original argument to Git for branch and upstream handling.
         if !dirs.is_empty() || req.start is .Revision(_) {
             if inspect(".", req.start)?.commit != repo.commit {
@@ -188,11 +250,11 @@ priv fn create(req: Request, args: Vec<str>, dirs: Vec<str>, watcher: std.sys.Si
         }
         let mode = registration_mode(repo, hook)
         check_signal(watcher)?
-        (ready, mode)
+        (ready, mode, move fd, move key)
     }
     // Handle every failure here. An error escaping this boundary would
     // allow a second `worktree add` against a possibly registered path.
-    let status = registered(repo, stage, dest, args, mode, counts, mut timings) catch {
+    let status = registered(repo, stage, dest, args, mode, move lock, key, counts, mut timings) catch {
         Problem { why } => {
             std.sys.Stdio.eprintln("sap: $why. Inspect $dest and ${stage.dir} before retrying.")
             1

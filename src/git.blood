@@ -20,8 +20,8 @@ priv fn exit_code(status: std.sys.Exit) -> u8 {
 priv enum WorktreeMode { Normal, Register, RegisterWithoutSapHook }
 
 // User-facing commands keep Git's own terminal, diagnostics and exit code.
-priv fn worktree(action: str, args: Vec<str>, mode: WorktreeMode = .Normal)
-    -> u8 needs { std.sys.Process } fails { std.sys.IoError } {
+priv fn worktree(action: str, args: Vec<str>, mode: WorktreeMode = .Normal, registration: str = "")
+    -> u8 needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
     let argv: Vec<str> = []
     if mode is .RegisterWithoutSapHook {
         argv.append_move(["-c", "hook.sap-prewarm.enabled=false"])
@@ -29,7 +29,17 @@ priv fn worktree(action: str, args: Vec<str>, mode: WorktreeMode = .Normal)
     argv.append_move(["worktree", action.clone()])
     if !(mode is .Normal) { argv.push("--no-checkout") }
     argv.append_cloned(args)
-    let child = std.sys.spawn_io(git(move argv), .{
+    let cmd = git(move argv)
+    if !registration.is_empty() {
+        // Only this Git and its hooks inherit the registration scope.
+        let env: Vec<str> = []
+        for (key, value) in std.sys.Env.vars() {
+            if key != registration { env.push("$key=$value") }
+        }
+        env.push("$registration=${std.sys.Process.pid()}")
+        cmd.env = .Some(move env)
+    }
+    let child = std.sys.spawn_io(cmd, .{
         stdin: .Inherit, stdout: .Inherit, stderr: .Inherit,
         own_group: false, reset_sigpipe: true,
     })?

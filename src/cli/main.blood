@@ -240,7 +240,7 @@ priv fn add(move words: Vec<str>) -> u8 needs { Checkout } fails { std.sys.IoErr
     } else {
         trace("git worktree add (unsupported options or revision)")
     }
-    worktree("add", args)?
+    delegated_add(args)?
 }
 
 pub fn main() -> u8 {

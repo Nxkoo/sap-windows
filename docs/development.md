@@ -29,6 +29,12 @@ When you start from another revision (for example, `--from main`), Sap can borro
 
 LF normalization requires a carriage return. Workers look for one while hashing. For `text=auto`, a NUL in the first chunk containing a carriage return identifies binary data and avoids a second read. Otherwise Git checks the conversion. Explicit `text` keeps the check even with a NUL; `-text` and `binary` disable normalization even with an inherited `eol=lf`.
 
+### Simultaneous checkouts
+
+Git can discover another worktree while its `commondir` file is still empty. A second `git worktree add` can then fail after creating its branch. Sap coordinates adds with an advisory lock on the common Git directory, shared by linked worktrees. It prepares files in parallel, waits before the final revision and hook checks, and releases the lock when Git exits, before installing files. When Sap delegates the entire checkout to Git, it holds the lock for that command.
+
+`SAP_TRACE=1` reports a wait. Interrupting a waiting add discards its private stage. A synchronous Git hook can call Sap again in the same repository: the Git child inherits a repository-specific `SAP_REGISTERING_*` variable identifying the waiting parent. Preserve that variable in synchronous hooks and avoid launching parallel adds inside them. Direct Git commands and older Sap binaries do not take the lock.
+
 ## When Sap uses Git
 
 `git sap new -b feature/auth` picks a folder beside the checkout root, even if you run it from a subdirectory. Slashes become hyphens, so `feature/auth` and `feature-auth` pick the same folder. If it already exists, Sap stops before creating the branch. To choose another folder, use `git sap new -b feature/auth ../auth`.

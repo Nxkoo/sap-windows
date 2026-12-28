@@ -39,6 +39,110 @@ priv fn after_registration(r: Run, base: str, body: str) -> str
 
 priv const OCCUPY_INDEX: str = "echo busy > .git/worktrees/wt/index.lock"
 
+priv fn await_trace(mut child: std.sys.IoChild, message: str) needs { std.r#test.Asserts }
+    fails { std.Malformed } {
+    let log = std.bytes.Bytes.new()
+    while !log.to_str()?.contains(message) {
+        if (std.sys.IoChild.read_stderr_within(mut child, mut log, 5_000_000_000) ?? 0) == 0 {
+            std.r#test.fail_msg("expected $message: ${log.to_str()?}")
+        }
+    }
+}
+
+test "Git runs under the common registration lock and failure releases it" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("sap-register-lock-")?
+        defer tmp.close()?
+        let r = seed(tmp.path())?
+        let .Some(git) = std.sys.which("git", .BinaryOnly) else { fail Fault { why: "Git required" } }
+        r.env.insert("REAL_GIT", git.clone())
+        r.env.insert("PATH", "${tmp.path()}:${std.sys.Env.var("PATH") ?? "/usr/bin:/bin"}")
+        script(tmp.join("git")?, r#"if [ "$1" = worktree ] && [ "$2" = add ]; then
+    echo "registering now" >&2
+    read -r reply
+    exit 42
+fi
+exec "$REAL_GIT" "$@""#)?
+        let fd = std.sys.Fs.open("${r.dir}/.git", .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let binary = std.sys.Fs.resolve("../git-sap")?
+        for value in ["0", "1"] {
+            r.env.insert("SAP_NO_CLONE", value.clone())
+            let cmd = r.command(binary, ["new", "-d", "../wt"])
+            let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+            {
+                errdefer child.abort()
+                await_trace(mut child, "registering now")?
+                assert (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)) is .Err(std.sys.IoError { kind: .WouldBlock, .. })
+                child.write_all("done\n")?
+            }
+            assert child.close()?.status is .Code { code: 42 }
+            std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+            std.sys.Fs.lock(fd, .Unlock)?
+        }
+    }
+}
+
+// Model the instant after another Git has written gitdir but has only
+// opened commondir. Use a linked donor so its private Git directory cannot
+// accidentally serve as the lock shared by all worktrees.
+test "registration waits for a complete sibling before creating a branch" {
+    provide { std.sys.Host, std.os.Libc } {
+        for action in ["include", "delegate", "interrupt", "move"] {
+            let tmp = std.r#test.TempDir.with_prefix("sap-register-wait-")?
+            defer tmp.close()?
+            let r = seed(tmp.path())?
+            let _ = r.git(["worktree", "add", "-q", "-b", "donor", "../donor"])?
+            let donor = r.at(tmp.join("donor")?)
+            std.sys.Fs.make_dir_all("${donor.dir}/cache")?
+            put("${donor.dir}/cache/object", "built")?
+            let common = "${r.dir}/.git"
+            let pending = "$common/worktrees/pending"
+            let lock = std.sys.Fs.open(common, .Read)?
+            defer std.sys.Fs.close_quiet(move lock)
+            std.sys.Fs.lock(lock, .Exclusive)?
+            std.sys.Fs.make_dir_all(pending)?
+            put("$pending/gitdir", "${tmp.path()}/pending/.git\n")?
+            put("$pending/commondir", "")?
+            let args: Vec<str> = ["new", "-b", "trial", "../wt"]
+            if action == "delegate" { donor.env.insert("SAP_NO_CLONE", "1") }
+            else { args.append_move(["--include", "cache"]) }
+            let binary = std.sys.Fs.resolve("../git-sap")?
+            let child = std.sys.spawn_io(donor.command(binary, move args), std.sys.SpawnOptions.piped())?
+            {
+                errdefer child.abort()
+                await_trace(mut child, "waiting for worktree registration")?
+                assert !std.sys.Fs.exists("$common/refs/heads/trial")?
+                assert !std.sys.Fs.exists(tmp.join("wt")?)?
+                if action == "interrupt" {
+                    std.sys.Process.kill(child.pid().to_u64(), std.os.SIGTERM)?
+                } else {
+                    std.sys.Fs.remove_tree(pending)?
+                    if action == "move" { let _ = donor.git(["commit", "--allow-empty", "-qm", "advance"])? }
+                    std.sys.Fs.lock(lock, .Unlock)?
+                }
+            }
+            let out = child.close()?
+            assert !out.timed_out
+            assert matching("$common/worktrees/donor", "sap-stage-")?.is_empty()
+            if action == "interrupt" || action == "move" {
+                if action == "interrupt" { assert out.status is .Code { code: 143 } }
+                else {
+                    assert out.status is .Code { code: 1 }
+                    assert out.stderr.contains("HEAD moved during preparation")
+                }
+                assert !std.sys.Fs.exists("$common/refs/heads/trial")?
+                assert !std.sys.Fs.exists(tmp.join("wt")?)?
+            } else {
+                assert out.status is .Code { code: 0 }
+                let wt = r.at(tmp.join("wt")?)
+                assert wt.git(["branch", "--show-current"])?.trim() == "trial"
+                if action == "include" { assert text("${wt.dir}/cache/object")? == "built" }
+            }
+        }
+    }
+}
+
 test "a failed worktree add is never retried and only an unregistered stage is discarded" {
     provide { std.sys.Host, std.os.Libc } {
         let body = r#"if [ "$1" = worktree ] && [ "$2" = add ]; then
