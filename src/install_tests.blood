@@ -77,21 +77,38 @@ priv fn interfere_after(path: str, moves: u64) needs { std.sys.Fs, std.sys.Clock
     std.sys.write_text(path, "theirs")?
 }
 
-priv fn lose_lock(replace: bool) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    std.sys.Clock.sleep(std.time.millis(1))
+priv fn lose_lock(replace: bool, moves: u64) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Clock.sleep(std.time.Duration { ns: moves.to_i64() * 1_000_000 + 500_000 })
     std.sys.Fs.rename("/admin/index.lock", "/old")?
     if replace { std.sys.write_text("/admin/index.lock", "theirs")? }
 }
 
+test "a missing staged index leaves the registered worktree for inspection" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, MemoryStages, std.sys.Clock.Fixed } {
+        let stage = staged_files(1)?
+        std.sys.write_text("/dest/.git", "registered")?
+        std.sys.Fs.remove(stage.index)?
+        let result: Option<u8> = try finish_registration(stage, "/dest", 0) {
+            install_files(stage, "/dest", "/admin")?
+        }
+        assert result.is_none()
+        assert std.sys.Fs.exists(stage.dir)? && record_matches("/dest/.git", "registered")
+        assert !std.sys.Fs.exists("/admin/index.lock")? && !std.sys.Fs.exists("/admin/index")?
+        assert record_matches("/dest/file-0", "verified 0") != record_matches("${stage.tree}/file-0", "verified 0")
+    }
+}
+
 @tag("simulation")
-test "losing the lock during installation stops index publication" {
+test "losing the lock during installation stops index publication" (seed: u64, mut t: std.Tape) {
+    let count = t.uint_span(1, 8)
+    let moves = t.pick(count)
     for replace in [false, true] {
         provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture,
                   MemoryStages, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
-            let stage = staged_files(3)?
+            let stage = staged_files(count)?
             std.sys.write_text("/dest/.git", "registered")?
             let result = scope {
-                let other = fork { lose_lock(replace)? }
+                let other = fork { lose_lock(replace, moves)? }
                 let code: Option<u8> = try finish_registration(stage, "/dest", 0) {
                     install_files(stage, "/dest", "/admin")?
                 }
