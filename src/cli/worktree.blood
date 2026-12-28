@@ -100,6 +100,11 @@ priv fn install_files(stage: Stage, dest: str, admin: str)
     for entry in std.sys.Fs.list(stage.tree)? {
         StageFs.publish("${stage.tree}/${entry.name}", "$dest/${entry.name}")?
     }
+    // A long install can outlive the lock. Refuse to commit the index if
+    // the name no longer refers to our open file. The move is still exclusive.
+    if std.sys.Fs.stat_fd(fd)?.file_id() != std.sys.Fs.lstat(lock)?.file_id() {
+        fail Problem { why: "lost ownership of $lock" }
+    }
     StageFs.publish(stage.index, index)?
 }
 

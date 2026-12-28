@@ -77,6 +77,37 @@ priv fn interfere_after(path: str, moves: u64) needs { std.sys.Fs, std.sys.Clock
     std.sys.write_text(path, "theirs")?
 }
 
+priv fn lose_lock(replace: bool) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Clock.sleep(std.time.millis(1))
+    std.sys.Fs.rename("/admin/index.lock", "/old")?
+    if replace { std.sys.write_text("/admin/index.lock", "theirs")? }
+}
+
+@tag("simulation")
+test "losing the lock during installation stops index publication" {
+    for replace in [false, true] {
+        provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture,
+                  MemoryStages, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+            let stage = staged_files(3)?
+            std.sys.write_text("/dest/.git", "registered")?
+            let result = scope {
+                let other = fork { lose_lock(replace)? }
+                let code: Option<u8> = try finish_registration(stage, "/dest", 0) {
+                    install_files(stage, "/dest", "/admin")?
+                }
+                std.tasks.Task.join(move other)?
+                code
+            }
+            assert result.is_none()
+            assert !std.sys.Fs.exists("/admin/index")? && record_matches(stage.index, "verified index")
+            assert std.sys.Fs.exists("/old")?
+            assert std.sys.Fs.exists("/admin/index.lock")? == replace
+            if replace { assert record_matches("/admin/index.lock", "theirs") }
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("/admin/index.lock")
+        }
+    }
+}
+
 @tag("simulation")
 test "a competing writer wins between inspection and any file or index rename" (seed: u64, mut t: std.Tape) {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture,
