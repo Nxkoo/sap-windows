@@ -50,6 +50,8 @@ test "a failed owner write leaves a fresh pool retryable" {
         std.sim.SimFsFaults { eio_at: 0, space: 1 },
         std.sim.SimFsFaults { eio_at: 1, space: 0 },
         std.sim.SimFsFaults { eio_at: 0, space: 0, short_write_at: 1 },
+        std.sim.SimFsFaults { eio_at: 0, space: 0, meta_eio_at: 3 },
+        std.sim.SimFsFaults { eio_at: 0, space: 0, meta_eio_at: 4 },
     ] {
         provide { std.sim.SimDisk, std.sys.SimFs } {
             std.sim.Disk.faults(faults)
@@ -62,6 +64,14 @@ test "a failed owner write leaves a fresh pool retryable" {
             assert (try make_private("/pool")).is_err()
             assert record_matches("/pool/owner", POOL_MARKER)
         }
+    }
+}
+
+test "a transient stat failure after mkdir cannot strand a pool without its marker" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        std.sim.Disk.faults(.{ eio_at: 0, space: 0, meta_eio_at: 2 })
+        make_private("/pool")?
+        assert record_matches("/pool/owner", POOL_MARKER)
     }
 }
 

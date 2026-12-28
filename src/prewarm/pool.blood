@@ -24,7 +24,9 @@ priv fn make_private(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.create_dir_mode(path, 0o700)?
     // Without an owner marker neither warm nor cool can reclaim this name.
     // On failure remove only the same empty directory, never its contents.
-    let created = std.sys.Fs.lstat(path)?
+    // Retry a transient metadata error once: cleanup itself needs this ID.
+    let created = std.sys.Fs.lstat(path) ?? std.sys.Fs.lstat(path)?
+    if !(created.kind is .Dir) { fail std.sys.IoError { path: path.clone(), kind: .NotDir } }
     errdefer {
         if (try std.sys.Fs.lstat(path)) is .Ok(now) && now.kind is .Dir && now.file_id() == created.file_id() {
             let _ = try std.sys.Fs.remove(path)
