@@ -267,7 +267,9 @@ priv fn claim(r: Run, i: u64, mut logs: Vec<str>)
         },
     }
     let out = child.close()?
-    if !(out.status is .Code { code: 0 }) { fail Fault { why: out.stderr } }
+    if out.timed_out || !(out.status is .Code { code: 0 }) {
+        fail Fault { why: "claim wt$i (timeout: ${out.timed_out}): ${out.stderr}" }
+    }
     logs.push(out.stderr)
 }
 

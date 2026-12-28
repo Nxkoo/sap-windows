@@ -12,13 +12,18 @@ test "four slots serve simultaneous claims while the writer is locked" {
             assert waiting.insert(std.sys.Fs.stat("$pool/slot-$i/tree/keep")?.inode)
         }
         let logs: Vec<str> = []
-        std.sys.Fs.with_lock("$pool/worker.lock", .Exclusive) {
-            claim(r, 0, mut logs)?
-            assert matching(pool, "slot-")?.is_empty()
-            // Once all four are taken, a fifth agent can proceed normally.
-            logs.push(r.native(["-d", "../fifth"])?)
-        }?
-        for log in logs { wait_for_workers(log)? }
+        try {
+            std.sys.Fs.with_lock("$pool/worker.lock", .Exclusive) {
+                claim(r, 0, mut logs)?
+                assert matching(pool, "slot-")?.is_empty()
+                // Once all four are taken, a fifth agent can proceed normally.
+                logs.push(r.native(["-d", "../fifth"])?)
+            }?
+            for log in logs { wait_for_workers(log)? }
+        } catch {
+            Fault { why } => std.r#test.fail_msg("$why\n${std.text.join(logs, "\n")}"),
+            _ => ?,
+        }
         assert logs.len() == 5 && !logs[4].contains("prewarmed checkout")
         for i in 0..4 {
             assert logs[i].contains("prewarmed checkout")
