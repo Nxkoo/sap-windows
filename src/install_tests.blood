@@ -1,0 +1,107 @@
+namespace sap
+
+priv fn staged_files(count: u64) -> Stage needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let repo = Repo { root: "/src", admin: "/admin", common: "/admin", commit: "a", hook: "" }
+    let stage = stage_at(repo, "/stage")
+    std.sys.Fs.make_dir_all(stage.tree)?
+    std.sys.write_text(stage.index, "verified index")?
+    for i in 0..count { std.sys.write_text("${stage.tree}/file-$i", "verified $i")? }
+    std.sys.Fs.create_dir("/admin")?
+    std.sys.Fs.create_dir("/dest")?
+    stage
+}
+
+test "registration status determines whether to retain or discard the private stage" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, MemoryStages, std.sys.Clock.Fixed } {
+        let stage = staged_files(2)?
+        std.sys.write_text("/dest/.git", "registered")?
+        let failed = try {
+            finish_registration(stage, "/dest", 42) { install_files(stage, "/dest", "/admin")? }?
+        } catch {
+            Problem { why } => { assert why == "Git failed during registration"; 1u8 },
+            _ => ?,
+        }
+        assert failed == 1 && std.sys.Fs.exists(stage.index)?
+        assert !std.sys.Fs.exists("/admin/index")? && std.sys.Fs.list("/dest")?.len() == 1
+        std.sys.Fs.remove("/dest/.git")?
+        assert finish_registration(stage, "/dest", 42) { install_files(stage, "/dest", "/admin")? }? == 42
+        assert !std.sys.Fs.exists(stage.dir)?
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+    }
+}
+
+// Inject a failed rename after each possible prefix, including all files
+// moved but the index still pending. Never assume a directory listing order.
+priv layer InterruptedMoves: StageFs needs { StageFs, std.sys.Fs } {
+    fn owned(path: str) -> bool { StageFs.owned(path) }
+    fn publish(from: str, to: str) fails { Problem } {
+        let entries = std.sys.Fs.list("/dest") ?? fail Problem { why: "missing destination" }
+        if record_matches("/stop", "${entries.len() - 1}") { fail Problem { why: "interrupted" } }
+        StageFs.publish(from, to)?
+    }
+}
+
+test "every interrupted installation preserves both sides of the move boundary" {
+    for stop in 0..6 {
+        provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture,
+                  MemoryStages, InterruptedMoves, std.sys.Clock.Fixed } {
+            let stage = staged_files(4)?
+            std.sys.write_text("/dest/.git", "registered")?
+            std.sys.write_text("/stop", "$stop")?
+            let completed = try {
+                finish_registration(stage, "/dest", 0) { install_files(stage, "/dest", "/admin")? }? == 0
+            } catch {
+                Problem { why } => { assert why == "interrupted"; false },
+                _ => ?,
+            }
+            assert completed == (stop == 5)
+            assert std.sys.Fs.exists(stage.dir)? != completed
+            assert !std.sys.Fs.exists("/admin/index.lock")?
+            assert record_matches("/dest/.git", "registered")
+            assert record_matches("/admin/index", "verified index") == completed
+            assert record_matches(stage.index, "verified index") != completed
+            let moved = 0u64
+            for i in 0..4 {
+                let here = record_matches("/dest/file-$i", "verified $i")
+                assert here != record_matches("${stage.tree}/file-$i", "verified $i")
+                if here { moved += 1 }
+            }
+            assert moved == std.num.min(4u64, stop)
+            assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        }
+    }
+}
+
+priv fn interfere_after(path: str, moves: u64) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Clock.sleep(std.time.Duration { ns: moves.to_i64() * 1_000_000 + 500_000 })
+    std.sys.write_text(path, "theirs")?
+}
+
+@tag("simulation")
+test "a competing writer wins between inspection and any file or index rename" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture,
+              MemoryStages, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let count = t.uint_span(1, 8)
+        let moves = t.pick(count + 1)
+        let stage = staged_files(count)?
+        std.sys.write_text("/dest/.git", "registered")?
+        let files = std.sys.Fs.list(stage.tree)?
+        let path = if moves == count { "/admin/index" } else { "/dest/${files[moves].name}" }
+        let result = scope {
+            let other = fork { interfere_after(path, moves)? }
+            let code: Option<u8> = try finish_registration(stage, "/dest", 0) {
+                install_files(stage, "/dest", "/admin")?
+            }
+            std.tasks.Task.join(move other)?
+            code
+        }
+        assert result.is_none() && record_matches(path, "theirs")
+        assert record_matches(stage.index, "verified index")
+        assert !std.sys.Fs.exists("/admin/index.lock")?
+        assert std.sys.Fs.exists("/admin/index")? == (moves == count)
+        assert std.sys.Fs.list(stage.tree)?.len() == count - moves
+        for i in 0..count {
+            assert record_matches("/dest/file-$i", "verified $i") != record_matches("${stage.tree}/file-$i", "verified $i")
+        }
+    }
+}
