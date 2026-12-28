@@ -153,3 +153,50 @@ test "a competing writer wins between inspection and any file or index rename" (
         }
     }
 }
+
+// An included tree moves as a single directory. A build starting in the
+// destination can create target/ just before that move or write into it after.
+priv fn start_build(moves: u64) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Clock.sleep(std.time.Duration { ns: moves.to_i64() * 1_000_000 + 500_000 })
+    std.sys.Fs.make_dir_all("/dest/target/debug")?
+    std.sys.write_text("/dest/target/debug/new", "theirs")?
+}
+
+@tag("simulation")
+test "a concurrent build cannot lose its files or receive half an included tree" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture,
+              MemoryStages, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let count = t.pick(8)
+        let stage = staged_files(count)?
+        std.sys.write_text("/dest/.git", "registered")?
+        std.sys.Fs.make_dir_all("${stage.tree}/target/debug/deps")?
+        std.sys.write_text("${stage.tree}/target/debug/deps/lib", "library")?
+        std.sys.write_text("${stage.tree}/target/debug/rg", "binary")?
+        let before_target = 0u64
+        for entry in std.sys.Fs.list(stage.tree)? {
+            if entry.name == "target" { break }
+            before_target += 1
+        }
+        let moves = t.pick(count + 2)
+        let installed = scope {
+            let build = fork { start_build(moves)? }
+            let result: Option<u8> = try finish_registration(stage, "/dest", 0) {
+                install_files(stage, "/dest", "/admin")?
+            }
+            std.tasks.Task.join(move build)?
+            result == .Some(0)
+        }
+        assert installed == (moves > before_target)
+        assert record_matches("/dest/target/debug/new", "theirs")
+        let kept = if installed { "/dest" } else { stage.tree.clone() }
+        assert record_matches("$kept/target/debug/deps/lib", "library")
+        assert record_matches("$kept/target/debug/rg", "binary")
+        assert std.sys.Fs.exists(stage.dir)? != installed
+        assert record_matches("/admin/index", "verified index") == installed
+        assert !std.sys.Fs.exists("/admin/index.lock")?
+        if !installed {
+            assert record_matches(stage.index, "verified index")
+            assert std.sys.Fs.list("/dest/target/debug")?.len() == 1
+        }
+    }
+}
