@@ -127,6 +127,38 @@ test "a ref that moves during staging goes back to Git before registration" {
     }
 }
 
+test "a branch matching the folder appears after preflight" {
+    provide { std.sys.Host, std.os.Libc } {
+        for include in [false, true] {
+            let tmp = std.r#test.TempDir.with_prefix("sap-late-branch-")?
+            defer tmp.close()?
+            let r = seed(tmp.path())?
+            put("${r.dir}/file", "new\n")?
+            r.commit()?
+            std.sys.Fs.create_dir("${r.dir}/cache")?
+            put("${r.dir}/cache/data", "built")?
+            r.env.insert("SOURCE", r.dir.clone())
+            let body = r#"case " $* " in
+    *" read-tree "*) "$REAL_GIT" -C "$SOURCE" branch topic HEAD~1 ;;
+esac"#
+            let args: Vec<str> = ["new", "../topic"]
+            if include { args.append_move(["--include", "cache"]) }
+            let out = intercept(r, tmp.path(), body, move args)?
+            assert r.rev("topic")? == r.rev("HEAD~1")?
+            assert matching("${r.dir}/.git", "sap-stage-")?.is_empty()
+            let wt = r.at(tmp.join("topic")?)
+            if include {
+                assert out.status is .Code { code: 1 } && out.stderr.contains("--include")
+                assert !std.sys.Fs.exists(wt.dir)?
+            } else {
+                assert out.status is .Code { code: 0 }
+                assert wt.rev()? == r.rev("topic")? && text("${wt.dir}/file")? == "one\n"
+                assert wt.git(["status", "--porcelain"])?.is_empty()
+            }
+        }
+    }
+}
+
 test "a shortcut reuses the source root but resolves a moving start point again" {
     provide { std.sys.Host, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sap-shortcut-ref-")?

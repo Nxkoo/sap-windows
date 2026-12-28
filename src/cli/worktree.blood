@@ -15,6 +15,14 @@ priv fn discover_shortcut(revision: Option<str>) -> Discovery
     .Ready(repo, warming)
 }
 
+// With just a path Git switches from creating a branch at HEAD to opening
+// an existing branch if one appears while Sap is preparing the files.
+priv fn check_inferred_branch(destination: str) needs { std.sys.Process } fails { Problem, std.sys.IoError } {
+    let name = std.path.file_name_view(destination) ?? fail Problem { why: "invalid destination" }
+    let branch = output(git(["show-ref", "--verify", "--quiet", "refs/heads/$name"]))?
+    if !(branch.status is .Code { code: 1 }) { fail Problem { why: "existing or ambiguous branch" } }
+}
+
 priv fn preflight(req: Request, repo: Repo) -> str
     needs { std.sys.Process, std.sys.Fs } fails { Problem, std.sys.IoError } {
     let path = req.path.to_owned()
@@ -24,11 +32,7 @@ priv fn preflight(req: Request, repo: Repo) -> str
     if std.sys.Fs.stat(parent)?.dev != std.sys.Fs.stat(repo.admin)?.dev {
         fail Problem { why: "destination on another volume" }
     }
-    if req.start is .InferBranch {
-        let name = std.path.file_name_view(destination) ?? fail Problem { why: "invalid destination" }
-        let branch = output(git(["show-ref", "--verify", "--quiet", "refs/heads/$name"]))?
-        if !(branch.status is .Code { code: 1 }) { fail Problem { why: "existing or ambiguous branch" } }
-    }
+    if req.start is .InferBranch { check_inferred_branch(destination)? }
     destination
 }
 
@@ -245,13 +249,12 @@ priv fn create(req: Request, args: Vec<str>, dirs: Vec<str>, watcher: std.sys.Si
         // belongs to the winner, so our whole stage is still disposable.
         check_destination(req.path, true)?
         // Pass the original argument to Git for branch and upstream handling.
-        if !dirs.is_empty() || req.start is .Revision(_) {
-            if inspect(".", req.start)?.commit != repo.commit {
-                let rev: view str = if req.start is .Revision(name) { name } else { "HEAD" }
-                fail Problem { why: "$rev moved during preparation" }
-            }
-            mark(mut timings, "revision")
+        if req.start is .InferBranch { check_inferred_branch(dest)? }
+        if inspect(".", req.start)?.commit != repo.commit {
+            let rev: view str = if req.start is .Revision(name) { name } else { "HEAD" }
+            fail Problem { why: "$rev moved during preparation" }
         }
+        mark(mut timings, "revision")
         let mode = registration_mode(repo, hook)
         check_signal(watcher)?
         (ready, mode, move fd, move key)

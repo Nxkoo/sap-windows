@@ -88,7 +88,7 @@ exec "$REAL_GIT" "$@""#)?
 // accidentally serve as the lock shared by all worktrees.
 test "registration waits for a complete sibling before creating a branch" {
     provide { std.sys.Host, std.os.Libc } {
-        for action in ["include", "delegate", "interrupt", "move"] {
+        for action in ["include", "delegate", "interrupt", "move", "move-plain"] {
             let tmp = std.r#test.TempDir.with_prefix("sap-register-wait-")?
             defer tmp.close()?
             let r = seed(tmp.path())?
@@ -106,7 +106,7 @@ test "registration waits for a complete sibling before creating a branch" {
             put("$pending/commondir", "")?
             let args: Vec<str> = ["new", "-b", "trial", "../wt"]
             if action == "delegate" { donor.env.insert("SAP_NO_CLONE", "1") }
-            else { args.append_move(["--include", "cache"]) }
+            else if action != "move-plain" { args.append_move(["--include", "cache"]) }
             let binary = std.sys.Fs.resolve("../git-sap")?
             let child = std.sys.spawn_io(donor.command(binary, move args), std.sys.SpawnOptions.piped())?
             {
@@ -118,7 +118,10 @@ test "registration waits for a complete sibling before creating a branch" {
                     std.sys.Process.kill(child.pid().to_u64(), std.os.SIGTERM)?
                 } else {
                     std.sys.Fs.remove_tree(pending)?
-                    if action == "move" { let _ = donor.git(["commit", "--allow-empty", "-qm", "advance"])? }
+                    if action == "move" || action == "move-plain" {
+                        put("${donor.dir}/file", "advanced\n")?
+                        donor.commit()?
+                    }
                     std.sys.Fs.lock(lock, .Unlock)?
                 }
             }
@@ -138,6 +141,10 @@ test "registration waits for a complete sibling before creating a branch" {
                 let wt = r.at(tmp.join("wt")?)
                 assert wt.git(["branch", "--show-current"])?.trim() == "trial"
                 if action == "include" { assert text("${wt.dir}/cache/object")? == "built" }
+                if action == "move-plain" {
+                    assert out.stderr.contains("HEAD moved during preparation")
+                    assert wt.rev()? == donor.rev()? && text("${wt.dir}/file")? == "advanced\n"
+                }
             }
         }
     }

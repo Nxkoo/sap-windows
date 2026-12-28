@@ -50,7 +50,7 @@ With an explicit folder, Git’s argument order applies: `git sap new -b fix/ui 
 
 For sharing, choose a **new folder on the same APFS volume**. For example, `git sap new -b feature/ui --from origin/main` starts at your local `origin/main` without fetching. Sap looks for matching files in the worktree you ran it from. It passes `origin/main` through to Git so your usual branch tracking settings apply.
 
-Sap rechecks explicit revisions other than `HEAD` just before registration. If a name is ambiguous or the revision has moved, Sap hands the original request to `git worktree add`. Git also handles existing empty destinations, sparse checkouts, submodules, custom filters, post-checkout hooks and some Git settings. With [`--include`](#including-ignored-directories), Sap stops instead of falling back to Git.
+Sap rechecks the start point just before registration, including the default `HEAD`. With only a path, it also checks whether a branch named after the folder has appeared. If the branch exists, a name is ambiguous or the revision has moved, Sap hands the original request to `git worktree add`. Git also handles existing empty destinations, sparse checkouts, submodules, custom filters, post-checkout hooks and some Git settings. With [`--include`](#including-ignored-directories), Sap stops instead of falling back to Git.
 
 To see how many files Sap cloned or why it used Git, run `SAP_TRACE=1 git sap new --detach ../scratch`.
 
@@ -149,7 +149,7 @@ SAP_NO_BULK=1 git sap new -b files       # clone files individually
 SAP_NO_CLONE=1 git sap new -b plain      # use Git for the entire checkout
 ```
 
-The [timer](../src/profile.blood) uses a monotonic clock and writes to stderr. `preflight` includes naming an inferred sibling: Sap checks the new branch name while inspecting the source and uses the reported worktree root to derive the path. Explicit revisions are checked again after preparation. `plan` includes directory clones. The worker times overlap and are already included in `workers`. To compare elapsed time, use the phase totals.
+The [timer](../src/profile.blood) uses a monotonic clock and writes to stderr. `preflight` includes naming an inferred sibling: Sap checks the new branch name while inspecting the source and uses the reported worktree root to derive the path. `revision` includes waiting for the registration lock and checking the destination and start point again. `plan` includes directory clones. The worker times overlap and are already included in `workers`. To compare elapsed time, use the phase totals.
 
 Sap uses Blood’s pool width, which defaults to one worker per available logical CPU. It starts at most one file worker per eligible file. Set `BLOOD_THREADS=4` before `git sap new` or the [local benchmark](benchmark.md#run-the-local-benchmark) to override the width. Background refills still use at most two workers.
 
