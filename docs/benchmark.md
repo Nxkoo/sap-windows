@@ -1,6 +1,6 @@
 # Sap benchmarks
 
-[Pulumi demo](#pulumi-docs) · [Other repositories](#time-to-a-clean-worktree) · [Disk space](#disk-space) · [CPU and first status](#creation-and-first-status) · [Profiles](#where-the-time-goes) · [Optimizing Sap](#optimizing-sap) · [Reproduce](../twig-results/README.md)
+[Pulumi demo](#pulumi-docs) · [Rust builds](#reusing-a-rust-build) · [Other repositories](#time-to-a-clean-worktree) · [Disk space](#disk-space) · [CPU and first status](#creation-and-first-status) · [Profiles](#where-the-time-goes) · [Optimizing Sap](#optimizing-sap) · [Reproduce](../twig-results/README.md)
 
 ## Pulumi docs
 
@@ -17,6 +17,31 @@ After one warm-up per tool, we rotated the order for **six rounds** with warm fi
 Extra disk space counts private file data, including Git’s worktree administration files. It excludes shared Git history, directory metadata and symlinks. Results vary by repository, machine and run.
 
 [Raw samples](../twig-results/pulumi-demo.json) · [Reproduce the demo](../twig-results/README.md#run-on-macos)
+
+## Reusing a Rust build
+
+How long does it take to get the first test result in a new worktree? We built [ripgrep at `669cb4c`](https://github.com/BurntSushi/ripgrep/tree/669cb4c755db20b26c3af3d923c042ae224c7496) once before timing. Each trial created a fresh worktree at the same commit, added a test and ran `cargo test --offline --locked --bin rg`. All 119 tests passed in every worktree.
+
+| Workflow | Checkout including copy | Crates compiled | Through test exit |
+| --- | ---: | ---: | ---: |
+| `git worktree add -b fix ../work` | 66 ms | 43 | 6.17 s |
+| Git plus `cp -cRp target ../work/target` | 605 ms | 9 | 3.52 s |
+| `git sap new -b fix ../work --include target` | 179 ms | 1 | 2.11 s |
+
+These are independent medians from six rounds on an M1 Pro with APFS, Git 2.98.0, Cargo and Rust 1.101.0, and [Sap `22c07c4`](https://github.com/rtzll/sap/commit/22c07c40dd9261e0f696609dfdb4d8274bc47952). Prewarming was off. We ran one warm-up per workflow, then tried each of the six possible orders once, running one checkout at a time. Git created the directory first in every round. Sap reached the test result first in every round.
+
+To try the same change, start with a clean build of that revision using the command above. After each checkout, append this test to `crates/core/flags/defs.rs` in the new worktree and run the same Cargo command there:
+
+```rust
+#[cfg(test)]
+#[test]
+fn last_max_count_can_be_zero() {
+    let args = parse_low_raw(["-m7", "--max-count=0"]).unwrap();
+    assert_eq!(Some(0), args.max_count);
+}
+```
+
+Cargo reused all the dependencies in this particular build. Other projects may invalidate artifacts after a path, toolchain or environment change.
 
 ## Time to a clean worktree
 
