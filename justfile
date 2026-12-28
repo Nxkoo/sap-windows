@@ -1,0 +1,32 @@
+# List recipes
+default:
+    @just --list
+
+# Run every CI step, with the fixed seeds CI uses
+check:
+    blood pkg fetch
+    blood check
+    blood lint --dead --entry sap.main sap
+    blood test
+    blood test --guard --skip-tag fuzz,simulation
+    blood test --asan --skip-tag fuzz,simulation
+    blood test --engine vm --tag simulation --seeds 64
+    blood test --engine vm --fuzz 1024 --tag fuzz
+    blood build --release -o git-sap
+    cd tools && blood check
+    cd tools && blood lint --dead --entry tools.main tools
+    cd tools && BLOOD_NO_VERDICT_CACHE=1 blood test
+
+# Run the Blood tests
+test:
+    blood test
+
+# Run many more simulation seeds and fuzz cases, starting at a seed
+stress seed="1" sims="1024" cases="20000":
+    blood test --engine vm --tag simulation --seeds {{seed}}:{{sims}}
+    blood test --engine vm --tag fuzz --seeds {{seed}}:{{cases}}
+    blood test --engine vm --tag fuzz --fuzz {{cases}}
+
+# Build the release executable
+build:
+    blood build --release -o git-sap
