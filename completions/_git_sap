@@ -1,0 +1,7 @@
+#autoload
+# Git's own zsh completion calls _git_sap in ksh emulation with the original
+# command line. The macOS zsh completion calls _git-sap with the subcommand.
+emulate -L zsh
+setopt extendedglob
+shift ${__git_cmd_idx:-1} words
+_git-sap && _ret=0

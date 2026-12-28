@@ -30,3 +30,7 @@ stress seed="1" sims="1024" cases="20000":
 # Build the release executable
 build:
     blood build --release -o git-sap
+
+# Install the binary, manual and shell completions for local use
+install prefix=(env("HOME") / ".local"): build
+    sh scripts/install.sh {{quote(prefix)}}

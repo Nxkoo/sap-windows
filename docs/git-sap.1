@@ -1,0 +1,138 @@
+.Dd December 28, 2026
+.Dt GIT-SAP 1
+.Os
+.Sh NAME
+.Nm git-sap
+.Nd create independent Git worktrees with APFS copy-on-write
+.Sh SYNOPSIS
+.Nm git sap new
+.Fl b Ar branch
+.Op Ar path Op Ar start-point
+.Op Fl Fl include Ar dir
+.Op Fl Fl print-path
+.Nm git sap new
+.Fl b Ar branch
+.Fl Fl from Ar start-point
+.Op Fl Fl include Ar dir
+.Op Fl Fl print-path
+.Nm git sap new
+.Op Fl Fl detach
+.Ar path
+.Op Ar start-point
+.Op Fl Fl include Ar dir
+.Op Fl Fl print-path
+.Nm git sap list
+.Op Fl Fl porcelain
+.Op Fl z
+.Nm git sap remove
+.Op Fl Fl force
+.Ar path
+.Nm git sap warm
+.Ar branch
+.Op Fl Fl slots Ar count
+.Nm git sap cool
+.Nm git sap doctor
+.Nm git sap
+.Op Fl h | Fl Fl version
+.Sh DESCRIPTION
+.Nm
+creates ordinary Git worktrees.
+For a new folder on the same APFS volume, Sap can clone matching files
+so the two checkouts share disk blocks until either copy changes.
+The new checkout starts at a commit, leaving local edits behind.
+Use Sap with trusted local repositories.
+.Sh COMMANDS
+.Bl -tag -width "doctor"
+.It Cm new , add
+Create a worktree.
+With
+.Fl b ,
+create a new branch at the start point (default: HEAD).
+Omit the path to create a sibling named after the repository and branch,
+replacing slashes in the branch name with hyphens.
+Use
+.Fl Fl from
+to specify the start point when omitting the path.
+With an explicit path, the following positional argument is the start point.
+Use
+.Fl Fl detach
+to work without a branch.
+Sap delegates unsupported checkouts to Git unless you requested
+.Fl Fl include .
+.It Cm list , remove
+Pass arguments to
+.Xr git-worktree 1 .
+Removing a checkout keeps its branch.
+Git can delete ignored files, even if you changed them.
+.It Cm warm
+Keep a spare checkout ready for a local branch.
+This installs a local reference-transaction hook and requires Git 2.54
+or later with named hooks.
+Each slot takes time and disk space to prepare.
+The default is one.
+.It Cm cool
+Remove Sap's hook and unused spares in this repository.
+Run before changing the branch or slot count, moving a manual installation,
+or uninstalling Sap.
+Registered worktrees and branches stay in place.
+.It Cm doctor
+Report versions, filesystem, checkout settings and prewarming status.
+This command reads the current worktree without creating or claiming a spare.
+It exits unsuccessfully if the worktree cannot be inspected or its
+configuration requires a Git checkout.
+.El
+.Sh CHECKOUT OPTIONS
+.Bl -tag -width "--print-path"
+.It Fl Fl include Ar dir
+Clone an ignored directory from the invoking worktree as it exists now.
+Repeat for more directories.
+Use literal, non-overlapping paths relative to the repository root.
+Both worktrees must ignore each directory.
+Finish builds first and check for secrets, stale dependencies and
+embedded absolute paths.
+Sap stops if it cannot include everything.
+.It Fl Fl print-path
+For the checkout forms above, reserve standard output for one absolute
+path followed by a newline after success.
+Paths containing line breaks are rejected.
+Check the exit status before using the path.
+.El
+.Sh ENVIRONMENT
+Set any of these variables to 1:
+.Bl -tag -width "SAP_NO_CLONE"
+.It Ev SAP_TRACE
+Explain clone counts, prewarming and Git fallback.
+.It Ev SAP_PROFILE
+Report checkout timings.
+.It Ev SAP_NO_POOL
+Bypass prewarming.
+.It Ev SAP_NO_BULK
+Disable directory cloning and prewarming.
+.It Ev SAP_NO_CLONE
+Use Git for the entire checkout.
+Incompatible with
+.Fl Fl include .
+.El
+.Sh EXAMPLES
+.Bd -literal -offset indent
+git sap new -b feature/auth
+git sap new -b fix/ui --from origin/main
+git sap new -b fix --include target
+dir=$(git sap new --detach ../try --print-path) && cd "$dir"
+git sap warm main --slots 2
+git sap doctor
+git sap cool
+.Ed
+.Sh RECOVERY
+Wait for Sap to finish before using the checkout.
+An interruption during installation can leave a partial worktree.
+Inspect the reported paths,
+.Cm git worktree list
+and
+.Cm git branch --list
+before retrying.
+.Sh SEE ALSO
+.Xr git 1 ,
+.Xr git-worktree 1
+.Pp
+.Lk https://github.com/rtzll/sap

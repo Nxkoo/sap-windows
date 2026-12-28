@@ -1,0 +1,26 @@
+#compdef git-sap
+
+local -a refs
+if (( CURRENT == 2 )); then
+    compadd -- new add list remove warm cool doctor help --version -h --help
+    return
+fi
+case $words[CURRENT-1] in
+    --include) _directories; return ;;
+    --from) refs=(refs/heads refs/remotes refs/tags) ;;
+    -b) _message 'new branch'; return ;;
+    --slots) _message 'positive slot count'; return ;;
+esac
+if [[ $words[2] == warm ]] && (( CURRENT == 3 )); then
+    refs=(refs/heads)
+fi
+if (( $#refs )); then
+    compadd -- ${(f)"$(git for-each-ref --format='%(refname:short)' $refs 2>/dev/null)"}
+    return
+fi
+case $words[2] in
+    new|add) _alternative 'options:option:(-b --detach --from --include --print-path -h)' 'paths:worktree:_directories' ;;
+    list) compadd -- --porcelain -z --verbose ;;
+    remove) _alternative 'options:option:(--force)' 'paths:worktree:_directories' ;;
+    warm) compadd -- --slots ;;
+esac
