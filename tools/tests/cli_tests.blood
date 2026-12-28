@@ -9,7 +9,15 @@ test "command help and usage errors work outside a repository" {
         assert help.contains("../<repo>-feature-auth")
         assert help.contains("--from <start-point>")
         assert help.contains("APFS")
-        for action in ["new", "add", "warm", "cool"] {
+        for flag in ["--version", "version", "-V"] {
+            let version = r.git(["sap", flag.clone()])?
+            assert version.starts_with("git-sap ") && version.ends_with("\n")
+            let number = version.strip_prefix("git-sap ")?.trim()
+            assert text("../package.blood")?.contains("version: \"$number\"")
+        }
+        let doctor = execute(r.command("git", ["sap", "doctor"]), true)?
+        assert doctor.stdout.contains("git version") && doctor.stdout.contains("inside a worktree")
+        for action in ["new", "add", "warm", "cool", "doctor"] {
             for flag in ["-h", "--help"] {
                 let out = execute(r.command("git", ["sap", action.clone(), flag.clone()]))?
                 assert out.stdout == help
@@ -27,6 +35,29 @@ test "command help and usage errors work outside a repository" {
         let unknown = execute(r.command("git", ["sap", "unknown", "--include"]), true)?
         assert unknown.status is .Code { code: 2 }
         assert unknown.stderr.contains("unknown command")
+    }
+}
+
+test "doctor reports APFS, Git configuration and the live pool without claiming a slot" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("sap-doctor-")?
+        defer tmp.close()?
+        let r = seed(tmp.path())?
+        let config = text("${r.dir}/.git/config")?
+        let info = r.at("${r.dir}/dir").git(["sap", "doctor"])?
+        assert info.contains("Filesystem: apfs") && info.contains("Prewarming: off")
+        assert text("${r.dir}/.git/config")? == config
+        assert !std.sys.Fs.exists("${r.dir}/.git/sap-pool-v1")?
+        let _ = r.git(["sap", "warm", "main", "--slots", "2"])?
+        assert r.git(["sap", "doctor"])?.contains("main (2/2 ready)")
+        assert r.git(["sap", "doctor"])?.contains("main (2/2 ready)")
+        let _ = r.git(["sap", "cool"])?
+        let _ = r.git(["config", "hook.sap-prewarm.command", "user supplied"])?
+        assert r.git(["sap", "doctor"])?.contains("do not match")
+        assert r.git(["config", "hook.sap-prewarm.command"])? == "user supplied\n"
+        let _ = r.git(["config", "core.sparseCheckout", "true"])?
+        let bad = execute(r.command("git", ["sap", "doctor"]), true)?
+        assert bad.stdout.contains("core.sparsecheckout")
     }
 }
 

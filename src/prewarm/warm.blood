@@ -139,15 +139,13 @@ priv fn registration_mode(repo: Repo, hook: HookCheck) -> WorktreeMode needs { s
 
 // Probe support without writing anything. Older Git versions can accept
 // the config keys but silently ignore them.
-priv fn check_hook_support() needs { std.sys.Process } fails { Problem, std.sys.IoError } {
+priv fn named_hooks() -> bool needs { std.sys.Process } fails { Problem, std.sys.IoError } {
     let result = output(git([
         "-c", "hook.sap-prewarm.command=:", "-c", "hook.sap-prewarm.event=reference-transaction",
         "hook", "list", "-z", "reference-transaction",
     ]))?
     let hooks = decode_lossy(move result.stdout)
-    if exit_code(result.status) != 0 || !hooks.split_views("\0").contains("sap-prewarm") {
-        fail Problem { why: "prewarming needs Git with named reference-transaction hooks enabled (git hook list)" }
-    }
+    exit_code(result.status) == 0 && hooks.split_views("\0").contains("sap-prewarm")
 }
 
 priv fn unset_hook(key: str, value: str) needs { std.sys.Process } fails { Problem, std.sys.IoError } {
@@ -233,7 +231,9 @@ priv fn warm(branch: str, slots: u64 = 1) -> u8 needs { Checkout } fails { Probl
     }
     let (repo, settings) = source()?
     if settings is .Disabled { fail Problem { why: "prewarming is disabled by the environment or Git configuration" } }
-    check_hook_support()?
+    if !named_hooks()? {
+        fail Problem { why: "prewarming needs Git with named reference-transaction hooks enabled (git hook list)" }
+    }
     let root = pool_dir(repo)
     let fresh = !std.sys.Fs.exists(root)?
     if fresh { make_private(root)? }

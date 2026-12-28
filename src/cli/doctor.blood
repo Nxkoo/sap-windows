@@ -1,0 +1,49 @@
+namespace sap
+
+// Inspect the saved record and the current branch tip, without consuming a
+// spare or trying to repair a hook. The checkout still validates every file.
+priv fn pool_status(repo: Repo, settings: Warming) -> str needs { Checkout } fails { Problem, std.sys.IoError } {
+    if !named_hooks()? { return "unavailable (requires Git 2.54+ with named hooks)" }
+    if settings is .Disabled { return "disabled by the environment or Git configuration" }
+    let root = pool_dir(repo)
+    let entries = hook_entries(false)?
+    if entries.is_empty() && !std.sys.Fs.exists(root)? { return "off (git sap warm <branch> to enable)" }
+    let .Some(watch) = active_watch(root, settings) else {
+        return "hook and pool do not match; inspect hook.sap-prewarm and $root"
+    }
+    let expected = hook_records(hook_command(watch.ref, hook_executable()?))
+    if entries != expected || hook_entries(true)? != expected {
+        return "hook differs from this installation; inspect hook.sap-prewarm before running git sap cool"
+    }
+    let branch = watch.ref.strip_prefix("refs/heads/") ?? watch.ref.clone()
+    let .Some(tip) = branch_tip(watch.ref)? else { return "missing branch $branch; run git sap cool" }
+    let ready = 0u64
+    for entry in std.sys.Fs.list(root)? {
+        if slot_index(entry.name) is .Some(i) && i < watch.slots && available("$root/${entry.name}", tip) {
+            ready += 1
+        }
+    }
+    "$branch ($ready/${watch.slots} ready)"
+}
+
+priv fn doctor() -> u8 needs { Checkout } fails { Problem, std.sys.IoError } {
+    let git_version = one_line(capture(git(["--version"]))?)?
+    std.sys.Stdio.write_out("git-sap $VERSION\n$git_version\n")?
+    let (repo, settings) = source() catch {
+        Problem { why } => {
+            std.sys.Stdio.write_out("Filesystem: ${volume_type(".")}\nCheckout: $why\n")?
+            std.sys.Stdio.write_out("Run inside a worktree with a commit. Unsupported checkouts use Git; --include requires Sap.\n")?
+            return 1
+        },
+        _ => ?,
+    }
+    let fs = volume_type(repo.root)
+    std.sys.Stdio.write_out("Worktree: ${repo.root}\nFilesystem: $fs\n")?
+    let same = std.sys.Fs.stat(repo.root)?.dev == std.sys.Fs.stat(repo.admin)?.dev
+    let sharing = if enabled("SAP_NO_CLONE") { "disabled (SAP_NO_CLONE=1)" }
+        else if fs != "apfs" { "APFS required for file sharing" }
+        else if !same { "worktree and Git directory are on different volumes" }
+        else { "use a new folder on this APFS volume; SAP_TRACE=1 shows checkout details" }
+    std.sys.Stdio.write_out("Sharing: $sharing\nPrewarming: ${pool_status(repo, settings)?}\n")?
+    0
+}

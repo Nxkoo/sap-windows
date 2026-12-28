@@ -1,7 +1,9 @@
 namespace sap
 
+priv const VERSION: str = "0.2.1"
+
 priv const HELP: str = """
-git sap — Copy-on-write Git worktrees for Apple Silicon Macs
+git sap — Copy-on-write Git worktrees for macOS
 
   git sap new -b <branch> [<path> [<start-point>]] [--include <dir>]...
   git sap new -b <branch> --from <start-point> [--include <dir>]...
@@ -10,6 +12,9 @@ git sap — Copy-on-write Git worktrees for Apple Silicon Macs
   git sap remove [--force] <path>
   git sap warm <branch> [--slots <n>]  # keep n spares ready (default: 1)
   git sap cool                         # remove Sap's hook and unused spares
+  git sap doctor                       # check this repository and prewarming
+  git sap --version
+  git sap -h                           # short help; git help sap for the manual
 
   git sap new -b feature/auth        # creates ../<repo>-feature-auth
   git sap new -b fix/ui --from main  # creates ../<repo>-fix-ui from main
@@ -203,6 +208,16 @@ priv fn run() -> u8 needs { Checkout }
             std.sys.Stdio.write_out(HELP)?
             0
         },
+        ("--version" | "-V" | "version", 0) => {
+            std.sys.Stdio.write_out("git-sap $VERSION\n")?
+            0
+        },
+        ("doctor", 0) => doctor()?,
+        ("doctor", 1) if words[0] == "-h" || words[0] == "--help" => {
+            std.sys.Stdio.write_out(HELP)?
+            0
+        },
+        ("doctor", _) => fail Problem { why: "usage: git sap doctor" },
         ("new" | "add", _) => add(move words)?,
         ("list" | "remove", _) => worktree(action, words)?,
         ("__notify", 1) => {

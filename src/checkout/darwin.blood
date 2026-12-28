@@ -7,6 +7,31 @@ priv shareable extern service Darwin {
         fails { std.os.Errno } = "flistxattr";
     fn path_attributes(@ptr path: [u8], mut names: [u8], options: i32) -> i64
         fails { std.os.Errno } = "listxattr";
+    fn getattrlist(path: std.ffi.CStr, attrs: VolumeAttrs, mut data: [u8], options: u32)
+        -> i32 fails { std.os.Errno } = "getattrlist";
+}
+
+// Darwin sys/attr.h: ATTR_VOL_INFO | ATTR_VOL_FSTYPENAME. This read-only
+// probe works on a directory, including a worktree on a mounted volume.
+@repr(C) @derive(Copy)
+priv struct VolumeAttrs {
+    bitmapcount: u16 = 5, reserved: u16 = 0,
+    common: u32 = 0, volume: u32 = 0x80100000, directory: u32 = 0, file: u32 = 0, forkattr: u32 = 0,
+}
+
+priv fn volume_type(path: str) -> str needs { Darwin } {
+    let data: [u8; 128] = [0; 128]
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(path) ?? return "unknown"
+        let _ = Darwin.getattrlist(name, VolumeAttrs {}, mut data, 0) ?? return "unknown"
+    }
+    // The attribute reference is relative to its own offset, after the
+    // length word. Its byte count includes the terminating NUL.
+    let size = std.bytes.load_u32_le(data, 0).to_u64()
+    let start = 4 + std.bytes.load_u32_le(data, 4).to_u64()
+    let len = std.bytes.load_u32_le(data, 8).to_u64()
+    if start < 12 || len < 2 || start + len > size || size > data.len() { return "unknown" }
+    std.text.from_utf8_slice(data[start..start + len - 1]) ?? "unknown"
 }
 
 priv const O_NOFOLLOW_ANY: i32 = 0x20000000
