@@ -96,12 +96,20 @@ test "occupied destinations survive and rejected adds create no branch" {
         let _ = r.reject(["sap", "new", dst.clone()])?
         assert r.git(["branch", "--list", "occupied"])?.is_empty()
         std.sys.Fs.symlink("missing", link)?
-        for path in [dst.clone(), "$dst/keep", link.clone()] {
+        let empty = tmp.join("empty")?
+        let alias = tmp.join("alias")?
+        std.sys.Fs.create_dir(empty)?
+        std.sys.Fs.symlink("empty", alias)?
+        for path in [dst.clone(), "$dst/keep", "$dst/keep/", "$dst/keep/nested",
+                     link.clone(), "$link/", "$alias/", "$alias//./."] {
             let _ = r.reject(["sap", "add", "-b", "retry", path.clone(), "HEAD"])?
             let _ = r.reject(["show-ref", "--verify", "--quiet", "refs/heads/retry"])?
         }
         assert text("$dst/keep")? == "mine"
         assert std.sys.Fs.read_link(link)? == "missing"
+        assert std.sys.Fs.read_link(alias)? == "empty" && std.sys.Fs.list(empty)?.is_empty()
+        let _ = r.git(["sap", "new", "-b", "retry", "$empty/"])?
+        assert r.at(empty).git(["branch", "--show-current"])?.trim() == "retry"
         let _ = r.reject(["sap", "new", "-b", "main", "../invalid"])?
         assert !std.sys.Fs.exists(tmp.join("invalid")?)?
         assert matching("${r.dir}/.git", "sap-stage-")?.is_empty()

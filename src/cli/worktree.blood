@@ -243,7 +243,7 @@ priv fn create(req: Request, args: Vec<str>, dirs: Vec<str>, watcher: std.sys.Si
         errdefer std.sys.Fs.close_quiet(move fd)
         // Another add may have won the path after preflight. Its .git
         // belongs to the winner, so our whole stage is still disposable.
-        check_destination(req.path.to_owned(), true)?
+        check_destination(req.path, true)?
         // Pass the original argument to Git for branch and upstream handling.
         if !dirs.is_empty() || req.start is .Revision(_) {
             if inspect(".", req.start)?.commit != repo.commit {
