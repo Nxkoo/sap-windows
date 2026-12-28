@@ -4,6 +4,7 @@ default:
 
 # Run CI's source checks, with the fixed seeds CI uses
 check:
+    python3 -B scripts/test_release.py
     blood pkg fetch
     blood check
     blood lint --dead --entry sap.main sap

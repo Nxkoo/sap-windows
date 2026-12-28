@@ -181,6 +181,7 @@ This spreads filesystem work across directories when the layout allows. All work
 From `sap/` on APFS with the [local build tools](#build-locally) and Git 2.54 or later:
 
 ```sh
+python3 -B scripts/test_release.py
 blood check
 blood lint --dead --entry sap.main sap
 blood test
