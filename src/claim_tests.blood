@@ -103,6 +103,87 @@ test "claim history rejects a duplicate hit and a premature miss" {
     }
 }
 
+priv fn cool_after(delay: u64) needs { std.sys.Fs, StageFs, std.sys.Clock } fails { Problem, std.sys.IoError } {
+    std.sys.Clock.sleep(std.time.millis(delay.to_i64()))
+    prune("/pool", .None)?
+}
+
+priv fn replace_slot(delay: u64, fault: u64) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Clock.sleep(std.time.Duration { ns: delay.to_i64() })
+    std.sys.Fs.rename("/pool/slot-0", "/earlier")?
+    if fault == 0 { return }
+    make_private("/pool/slot-0")?
+    std.sys.Fs.create_dir("/pool/slot-0/tree")?
+    let tip = if fault == 1 { "other" } else { "tip" }
+    std.sys.write_text("/pool/slot-0/ready", "$tip 1 1 0 ${fingerprint("original")} tree attrs")?
+    if fault != 2 { std.sys.write_text("/pool/slot-0/index", "replaced")? }
+}
+
+@tag("simulation")
+test "a slot disappearing or changing after observation cannot supply unchecked files" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.MemFs, MemoryStages, std.sys.Env.Test, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        make_private("/pool")?
+        ready_slot("/pool/slot-0", "tip", 0)?
+        ready_slot("/pool/slot-1", "tip", 1)?
+        let fault = t.pick(4)
+        let delay = t.uint_span(1, 999_999)
+        let (hit, _) = all {
+            claim_ready("/pool", 2, "tip", "/private")?,
+            replace_slot(delay, fault)?,
+        }
+        assert hit && record_matches("/earlier/ready", "tip 0")
+        if fault == 0 {
+            assert record_matches("/private/ready", "tip 1")
+        } else {
+            assert available("/pool/slot-1", "tip")
+            let repo = Repo { root: "/src", admin: "/admin", common: "/admin", commit: "tip", hook: "" }
+            let stage = stage_at(repo, "/private")
+            let mask = std.sys.Fs.stat(stage.tree)?.mode & 0o777
+            let info = std.sys.Fs.read_text("/private/ready")?
+            let why = try {
+                let _ = spare_inventory(repo.commit, stage, mask, info.split_views(" "))?
+                "accepted"
+            } catch {
+                Problem { why } => why,
+                std.sys.IoError { kind: .NotFound, .. } => "missing index",
+                _ => ?,
+            }
+            match fault {
+                1 => assert why == "stale spare or different permissions",
+                2 => assert why == "missing index",
+                _ => assert why == "changed spare index",
+            }
+        }
+    }
+}
+
+@tag("simulation")
+test "cooling races two readers without removing a claimed directory" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.MemFs, MemoryStages, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let slots = t.uint_span(1, 4)
+        make_private("/pool")?
+        for i in 0..slots { ready_slot("/pool/slot-$i", "tip", i)? }
+        let delay = t.pick(4)
+        let start = t.pick(4)
+        let (a, b, _) = all {
+            timed_claim(0, slots, start)?,
+            timed_claim(1, slots, start)?,
+            cool_after(delay)?,
+        }
+        let seen = Set.new<u64>()
+        for call in [a, b] {
+            let path = "/reader-${call.client}"
+            if call.op is .Some(i) {
+                assert i < slots && seen.insert(i)
+                assert record_matches("$path/ready", "tip $i")
+            } else { assert !std.sys.Fs.exists(path)? }
+        }
+        if delay > start + 1 { assert seen.len() == std.num.min(slots, 2u64) }
+        if start > delay + slots { assert seen.is_empty() }
+        assert std.sys.Fs.list("/pool")?.len() == 1 && record_matches("/pool/owner", POOL_MARKER)
+    }
+}
+
 // Generate histories longer than the finite model. A generation names a
 // particular directory: refilling the same slot must never reuse that name.
 priv fn slot_history(mut t: std.Tape, mut reach: verify.ReachTracker) -> verify.Check
