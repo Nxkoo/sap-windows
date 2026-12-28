@@ -1,5 +1,14 @@
 namespace sap
 
+test "only a versioned git-sap keg has a stable Homebrew path" {
+    assert brew_link("/opt/homebrew/Cellar/git-sap/0.2.2/bin/git-sap") is .Some("/opt/homebrew/opt/git-sap/bin/git-sap")
+    assert brew_link("/a b/Cellar/git-sap/HEAD-123/bin/git-sap") is .Some("/a b/opt/git-sap/bin/git-sap")
+    for path in ["/usr/local/bin/git-sap", "/opt/git-sap/bin/git-sap", "/Cellar/other/x/bin/git-sap",
+                 "/Cellar/git-sap/a/b/bin/git-sap", "/Cellar/git-sap//bin/git-sap", "/Cellar/git-sap/0/bin/sap"] {
+        assert brew_link(path).is_none()
+    }
+}
+
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
 priv fn check_request_budget(args: Vec<str>) -> Option<Request> from { args } {
     request(args)

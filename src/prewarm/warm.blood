@@ -172,17 +172,37 @@ priv fn remove_hook(required: bool) needs { std.sys.Process } fails { Problem, s
     if required { fail Problem { why: "hook.sap-prewarm changed; leaving it alone" } }
 }
 
-priv fn activate(root: str, ref: str, slots: u64, watcher: std.sys.SignalWatcher)
-    needs { Checkout } fails { Problem, std.sys.IoError, Cancelled } {
+// Git can run the hook with a different PATH. Homebrew replaces the versioned
+// keg on upgrade, but keeps opt/git-sap pointing at the installed keg.
+priv fn brew_link(exe: str) -> Option<str> {
+    let path = exe.strip_suffix("/bin/git-sap") ?? return .None
+    let parts = path.rsplit_once("/Cellar/git-sap/") ?? return .None
+    if parts.after.is_empty() || parts.after.contains("/") { return .None }
+    .Some("${parts.before}/opt/git-sap/bin/git-sap")
+}
+
+priv fn hook_executable() -> str needs { std.sys.Process, std.sys.Fs } fails { Problem, std.sys.IoError } {
     let exe = std.sys.Process.self_path()?
     if !exe.starts_with("/") || exe.contains("\n") { fail Problem { why: "unsupported executable path" } }
+    if brew_link(exe) is .Some(link) {
+        if (std.sys.Fs.resolve(link) ?? "") != exe || !std.sys.Fs.exists(link)? {
+            fail Problem { why: "Homebrew's $link does not point to this git-sap. Run warm with the active version." }
+        }
+        return link
+    }
+    exe
+}
+
+priv fn activate(root: str, ref: str, slots: u64, watcher: std.sys.SignalWatcher)
+    needs { Checkout } fails { Problem, std.sys.IoError, Cancelled } {
+    let exe = hook_executable()?
     let command = hook_command(ref, exe)
     let record = "$ref\n$exe"
     if slots > 1 { record.push("\n$slots") }
     let entries = hook_entries(false)?
     if !entries.is_empty() {
         if entries != hook_records(command) || hook_entries(true)? != entries || !record_matches("$root/watch", record) {
-            fail Problem { why: "hook.sap-prewarm is already configured. Run git sap cool before changing branches or slots." }
+            fail Problem { why: "hook.sap-prewarm is already configured. Run git sap cool before changing branches, slots or installations." }
         }
         maintain(root, ref, watcher)?
         return
