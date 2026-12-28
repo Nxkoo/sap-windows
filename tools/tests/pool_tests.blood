@@ -104,7 +104,8 @@ test "a damaged spare cannot transfer edits, extras, ignored files or attributes
         let pool = warm(r)?
         let slot = "$pool/slot-0"
         let tree = "$slot/tree"
-        for change in ["edit", "extra", "ignored", "symlink", "root", "empty", "index", "mode", "tag"] {
+        for change in ["edit", "extra", "ignored", "symlink", "root", "empty", "index", "missing-index",
+                       "missing-file", "mode", "tag"] {
             match change {
                 "edit" => {
                     let old = std.sys.Fs.stat("$tree/file")?.modified
@@ -126,6 +127,8 @@ test "a damaged spare cannot transfer edits, extras, ignored files or attributes
                 },
                 "empty" => std.sys.Fs.make_dir_all("$tree/$nested/new")?,
                 "index" => put("$slot/index", "bad")?,
+                "missing-index" => std.sys.Fs.remove("$slot/index")?,
+                "missing-file" => std.sys.Fs.remove("$tree/keep")?,
                 "mode" => chmod("$tree/keep", if std.sys.Fs.stat("$tree/keep")?.mode & 4 != 0 { 0o600 } else { 0o644 })?,
                 _ => tag(r, "$tree/keep")?,
             }
