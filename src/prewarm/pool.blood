@@ -162,19 +162,36 @@ priv fn prune(root: str, keep: Option<str>, slots: u64 = 0) needs { std.sys.Fs, 
     }
 }
 
+// Only Git discovery and the checkout builder vary in simulation.
+priv fn maintain(root: str, watched: str, watcher: std.sys.SignalWatcher)
+    needs { Checkout } fails { Problem, std.sys.IoError, Cancelled } {
+    maintain_with(root, watched, watcher, { =>
+        let (repo, settings) = source()?
+        (move repo, active_watch(root, settings))
+    }, { ref => branch_tip(ref)? }) { repo, stage, other_tip =>
+        let timings = timer(false)
+        let prepared = prepare(repo, stage, watcher, mut timings, .Normal, other_tip)?
+        seal(repo, stage, prepared)?
+    }?
+}
+
 // Re-read the selected local ref under the lock. A queued notification may
 // already be obsolete. The working directory is only a donor of verified
 // bytes: the selected branch can be checked out elsewhere.
-priv fn maintain(root: str, watched: str, watcher: std.sys.SignalWatcher)
-    needs { Checkout } fails { Problem, std.sys.IoError, Cancelled } {
-    let (repo, settings) = source()?
-    let .Some(watch) = active_watch(root, settings) else {
+priv fn maintain_with(root: str, watched: str, watcher: std.sys.SignalWatcher,
+                      current: () -> (Repo, Option<Watch>) from { current } fails E,
+                      tip_of: str -> Option<str> from { tip_of } fails E,
+                      build: (Repo, Stage, bool) -> () fails E)
+    needs { StageFs, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Signals }
+    fails { Problem, std.sys.IoError, Cancelled, E } {
+    let (repo, active) = current()?
+    let .Some(watch) = active else {
         fail Problem { why: "prewarming configuration changed" }
     }
     if root != pool_dir(repo) || watch.ref != watched {
         fail Problem { why: "prewarming configuration changed" }
     }
-    let current_tip = branch_tip(watched)?
+    let current_tip = tip_of(watched)?
     prune(root, current_tip, watch.slots)?
     let .Some(tip) = move current_tip else { fail Problem { why: "local branch $watched no longer exists" } }
     let other_tip = repo.commit != tip
@@ -185,27 +202,20 @@ priv fn maintain(root: str, watched: str, watcher: std.sys.SignalWatcher)
         let slot = "$root/slot-$i"
         if available(slot, repo.commit) { continue }
         if std.sys.Fs.exists(slot)? { fail Problem { why: "unrecognized spare directory: $slot" } }
-        build_spare(repo, root, slot, watch, other_tip, watcher)?
+        let (pid, nonce) = std.sys.Fs.temp_seed("building")
+        let building = "$root/building-$pid-$nonce"
+        make_private(building)?
+        let stage = stage_at(repo, building)
+        errdefer discard(stage)
+        build(repo, stage, other_tip)?
+        check_signal(watcher)?
+        let (latest, active) = current()?
+        if latest.common != repo.common || !(active is .Some(now) && now == watch)
+            || !(tip_of(watch.ref)? is .Some(tip) && tip == repo.commit) {
+            fail Problem { why: "branch or configuration changed during prewarming" }
+        }
+        StageFs.publish(building, slot)?
     }
-}
-
-priv fn build_spare(repo: Repo, root: str, slot: str, watch: Watch, other_tip: bool, watcher: std.sys.SignalWatcher)
-    needs { Checkout } fails { Problem, std.sys.IoError, Cancelled } {
-    let (pid, nonce) = std.sys.Fs.temp_seed("building")
-    let building = "$root/building-$pid-$nonce"
-    make_private(building)?
-    let stage = stage_at(repo, building)
-    errdefer discard(stage)
-    let timings = timer(false)
-    let prepared = prepare(repo, stage, watcher, mut timings, .Normal, other_tip)?
-    seal(repo, stage, prepared)?
-    check_signal(watcher)?
-    let (current, setting) = source()?
-    if current.common != repo.common || !(active_watch(root, setting) is .Some(now) && now == watch)
-        || !(branch_tip(watch.ref)? is .Some(tip) && tip == repo.commit) {
-        fail Problem { why: "branch or configuration changed during prewarming" }
-    }
-    StageFs.publish(building, slot)?
 }
 
 priv fn refill(watched: str) -> u8 needs { Checkout } fails { Problem, std.sys.IoError } {
