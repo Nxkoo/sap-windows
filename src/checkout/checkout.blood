@@ -2,7 +2,7 @@ namespace sap
 
 priv bundle Checkout = {
     std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Signals,
-    Darwin, std.sys.FsSys, std.os.Libc, std.tasks.Tasks,
+    Darwin, StageFs, std.sys.FsSys, std.os.Libc, std.tasks.Tasks,
 }
 
 @derive(Copy)

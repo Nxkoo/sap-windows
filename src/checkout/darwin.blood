@@ -146,6 +146,13 @@ priv fn clone_tree(from: str, dest: str, dirs: Vec<Directory>, i: u64, entries: 
     .Directory
 }
 
+// Two operations the portable filesystem cannot express: effective-UID
+// ownership of a private pool directory and a no-follow, exclusive rename.
+priv shareable service StageFs {
+    fn owned(path: str) -> bool;
+    fn publish(from: str, to: str) fails { Problem };
+}
+
 priv fn publish(from: str, to: str) needs { std.sys.FsSys } fails { Problem } {
     let _ = std.sys.FsSys.renamex_np(from, to, std.os.RENAME_EXCL | RENAME_NOFOLLOW_ANY) catch {
         std.os.Errno { code } => fail Problem { why: "cannot install $to exclusively (errno $code)" },

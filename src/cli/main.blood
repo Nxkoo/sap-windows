@@ -244,7 +244,7 @@ priv fn add(move words: Vec<str>) -> u8 needs { Checkout } fails { std.sys.IoErr
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, Darwin, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, Darwin, DarwinStages, std.tasks.PoolTasks } {
         try { run()? } catch {
             Problem { why } => {
                 std.sys.Stdio.eprintln("sap: $why")

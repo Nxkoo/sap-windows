@@ -4,6 +4,7 @@ Package {
     version: "0.2.0"
     entry: "sap.main"
     caps: [.Env, .Fs, .Process, .Stdio, .Scheduler]
+    test_caps: [.Clock]
     ffi: Ffi {
         symbols: ["flistxattr", "listxattr"]
     }

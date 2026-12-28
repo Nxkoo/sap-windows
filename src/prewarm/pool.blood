@@ -25,8 +25,13 @@ priv fn make_private(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.write_atomic("$path/owner", POOL_MARKER)?
 }
 
-priv fn available(slot: str, commit: str) -> bool needs { std.sys.Fs, std.os.Libc } {
-    owned_dir(slot) && small_text("$slot/ready") is .Some(header) && header.starts_with("$commit ")
+priv layer DarwinStages: StageFs needs { std.sys.Fs, std.os.Libc, std.sys.FsSys } {
+    fn owned(path: str) -> bool { owned_dir(path) }
+    fn publish(from: str, to: str) fails { Problem } { publish(from, to)? }
+}
+
+priv fn available(slot: str, commit: str) -> bool needs { std.sys.Fs, StageFs } {
+    StageFs.owned(slot) && small_text("$slot/ready") is .Some(header) && header.starts_with("$commit ")
 }
 
 // Only recognize names the zero-based preparation loop can publish.
@@ -38,18 +43,18 @@ priv fn slot_index(name: str) -> Option<u64> {
 }
 
 priv fn claim_ready(root: str, slots: u64, commit: str, path: str) -> bool
-    needs { std.sys.Fs, std.sys.FsSys, std.os.Libc } fails { std.sys.IoError } {
+    needs { std.sys.Fs, StageFs } fails { std.sys.IoError } {
     // Keep the common case free of directory scans. A depleted pool may have
     // far fewer entries than the configured count, especially during warmup.
     let first = "$root/slot-0"
-    if available(first, commit) && (try publish(first, path)).is_ok() { return true }
+    if available(first, commit) && (try StageFs.publish(first, path)).is_ok() { return true }
     if slots == 1 { return false }
     let contents = std.sys.Fs.list_lossless(root)?
     for entry in contents.entries {
         let .Some(i) = slot_index(entry.name) else { continue }
         if i == 0 || i >= slots { continue }
         let slot = "$root/${entry.name}"
-        if available(slot, commit) && (try publish(slot, path)).is_ok() { return true }
+        if available(slot, commit) && (try StageFs.publish(slot, path)).is_ok() { return true }
     }
     false
 }
@@ -61,7 +66,7 @@ priv fn claim(repo: Repo, outer: Stage, mut timings: Timer, hook: HookCheck, slo
     let path = "${outer.dir}/claimed"
     if !claim_ready(pool_dir(repo), slots, repo.commit, path)? { return .None }
     mark(mut timings, "claim")
-    if !owned_dir(path) { fail Problem { why: "invalid slot" } }
+    if !StageFs.owned(path) { fail Problem { why: "invalid slot" } }
     let stage = stage_at(repo, path)
     let probe = "${outer.dir}/permissions"
     std.sys.Fs.create_dir(probe)?
@@ -131,22 +136,22 @@ priv fn replenish(watched: str) needs { std.sys.Env, std.sys.Process, std.sys.St
 
 // Only writers use building-*/retired. Rename a stale slot out of the
 // reader's reach before removing it. Leave unrecognized directories alone.
-priv fn prune(root: str, keep: Option<str>, slots: u64 = 0) needs { std.sys.Fs, std.sys.FsSys, std.os.Libc }
+priv fn prune(root: str, keep: Option<str>, slots: u64 = 0) needs { std.sys.Fs, StageFs }
     fails { std.sys.IoError, Problem } {
     let retired = "$root/retired"
-    if owned_dir(retired) { std.sys.Fs.remove_tree(retired)? }
+    if StageFs.owned(retired) { std.sys.Fs.remove_tree(retired)? }
     // Cooling and rollback must also find spares after the watch is gone.
     let contents = std.sys.Fs.list_lossless(root)?
     for entry in contents.entries {
         let slot = "$root/${entry.name}"
-        if entry.name.starts_with("building-") && owned_dir(slot) {
+        if entry.name.starts_with("building-") && StageFs.owned(slot) {
             std.sys.Fs.remove_tree(slot)?
             continue
         }
         let .Some(i) = slot_index(entry.name) else { continue }
         if i < slots && keep is .Some(commit) && available(slot, commit) { continue }
-        if owned_dir(slot) {
-            publish(slot, retired) catch {
+        if StageFs.owned(slot) {
+            StageFs.publish(slot, retired) catch {
                 e => {
                     if std.sys.Fs.exists(slot)? { fail e }
                     continue
@@ -200,7 +205,7 @@ priv fn build_spare(repo: Repo, root: str, slot: str, watch: Watch, other_tip: b
         || !(branch_tip(watch.ref)? is .Some(tip) && tip == repo.commit) {
         fail Problem { why: "branch or configuration changed during prewarming" }
     }
-    publish(building, slot)?
+    StageFs.publish(building, slot)?
 }
 
 priv fn refill(watched: str) -> u8 needs { Checkout } fails { Problem, std.sys.IoError } {

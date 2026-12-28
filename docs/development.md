@@ -162,8 +162,9 @@ From `sap/` on APFS with the [local build tools](#build-locally) and Git 2.54 or
 blood check
 blood lint --dead --entry sap.main sap
 blood test
-blood test --guard --skip-tag fuzz
-blood test --asan --skip-tag fuzz
+blood test --guard --skip-tag fuzz,simulation
+blood test --asan --skip-tag fuzz,simulation
+blood test --engine vm --tag simulation --seeds 64
 blood test --engine vm --fuzz 1024 --tag fuzz
 blood build --release -o git-sap
 (
@@ -176,7 +177,7 @@ blood build --release -o git-sap
 
 - [Blood tests](../src/sap_tests.blood) exercise index parsing, path checks, blob verification and the exclusive rename syscall. Generated properties in [CLI arguments](../src/argument_tests.blood), [indexes](../src/index_tests.blood), [checkout policy](../src/policy_tests.blood) and [scheduling](../src/scheduling_tests.blood) also run as `fuzz`-tagged VM targets. Test-only budgets pin zero allocations for path checks, request parsing, link containment, slot names, job scheduling, record reads and attribute-path reuse. [Layer tests](../src/layers_tests.blood) use `MemFs`, `Env.Test` and `Stdio.Capture` for staging, pool records, locks, tracing and destination checks.
 - The [finite model](../src/lifecycle_tests.blood) explores a racing writer, cleanup and failed installation for one destination entry. Replacing exclusive rename with ordinary rename must produce a counterexample. The [prewarming model](../src/pool_tests.blood) races two readers across spare replacement and checks four separate faults: a nonexclusive claim, stale publication, accepting the wrong commit and accepting a damaged tree. Each mutation must trip its named invariant.
-- Run `--guard` and `--asan` as separate native test invocations; `--guard` rejects `--fuzz`. The manual workflow runs both with fuzz-tagged tests skipped, then runs the tagged VM fuzz targets.
+- Run `--guard` and `--asan` as separate native test invocations. The manual workflow runs the tape fuzzers and [virtual-time simulations](../src/claim_tests.blood) separately on the VM. Native deterministic forks run inline, so only the VM can exercise the competing schedules.
 - [Integration tests](../tools/tests) exercise `./git-sap` in disposable repositories. Rebuild the executable first. Disable cached test results because the binary and Git can change independently of the tests.
 - [Benchmark tests](../tools/bench) check the fixtures, workload selection, medians and traces. The benchmarks run separately with `blood run --release` in `tools/`.
 
