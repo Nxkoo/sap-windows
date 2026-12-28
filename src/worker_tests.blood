@@ -1,0 +1,117 @@
+namespace sap
+
+// Seven files split into [0,1,2], [3,4], [5,6]. Keep a literal reference
+// order independent of the production arithmetic and atomic cursor.
+priv const ORDER: [u64; 7] = [0, 3, 5, 1, 4, 6, 2]
+
+@derive(Copy, Eq, Hash)
+priv struct QueueView { left: u64 = 7, last: Option<u64> = .None }
+
+@derive(Copy)
+priv enum Pull { Next, Fail }
+
+@derive(Copy)
+priv struct QueueModel {}
+
+impl verify.Named<Pull> for QueueModel {
+    fn action_name(_m: QueueModel, a: Pull) -> str {
+        if a is .Next { "claim" } else { "fail while processing" }
+    }
+}
+
+impl verify.Model<QueueView, Pull> for QueueModel {
+    fn init(_m: QueueModel, mut out: Vec<QueueView>) { out.push(QueueView {}) }
+
+    fn actions(_m: QueueModel, s: QueueView, mut out: Vec<Pull>) {
+        out.push(.Next)
+        if s.left > 0 { out.push(.Fail) }
+    }
+
+    fn step(_m: QueueModel, s: QueueView, a: Pull) -> Option<QueueView> {
+        if s.left == 0 { return .Some(QueueView { left: 0 }) }
+        let left = if a is .Fail { 0u64 } else { s.left - 1 }
+        .Some(QueueView { left, last: .Some(ORDER[7 - s.left]) })
+    }
+
+    fn check(_m: QueueModel, _s: QueueView, mut _broken: Vec<verify.FailureId>) {}
+}
+
+priv struct QueueImpl { cursor: std.sync.Atomic<u64>, last: Option<u64> = .None }
+
+impl verify.Sut<QueueView, Pull> for QueueImpl {
+    fn reset(mut q: QueueImpl) {
+        q.cursor.store(0, .Relaxed)
+        q.last = .None
+    }
+
+    fn apply(mut q: QueueImpl, a: Pull) fails { verify.Refused } {
+        if a is .Next {
+            q.last = next_job(q.cursor, 7, 3)
+        } else {
+            let last: Option<u64> = .None
+            let result = try run_jobs(q.cursor, 7, 3) { i =>
+                last = .Some(i)
+                fail Problem { why: "verification failed" }
+            }
+            if result.is_ok() { fail verify.Refused {} }
+            q.last = last
+        }
+    }
+
+    fn observe(q: QueueImpl) -> QueueView {
+        QueueView { left: 7 - std.num.min(7u64, q.cursor.load(.Relaxed)), last: q.last }
+    }
+}
+
+test "the real job cursor conforms to every claim and failure in an uneven plan" {
+    let spec = verify.spec<QueueModel, QueueView, Pull>(QueueModel {})
+    let graph = spec.explore(.{ name: "worker queue" })
+    let queue = QueueImpl { cursor: std.sync.Atomic.new(0u64) }
+    spec.conform(graph, mut queue, name: "worker queue")
+}
+
+priv struct WorkerLog { started: Vec<(u64, u64)> = [], failed: Option<u64> = .None }
+
+priv fn simulated_batch(cursor: std.sync.Atomic<u64>, files: u64, delay: u64, fault: Option<u64>)
+    -> WorkerLog needs { std.sys.Clock } {
+    let log = WorkerLog {}
+    let result = try run_jobs(cursor, files, 3) { i =>
+        log.started.push((i, std.sys.Clock.now()))
+        std.sys.Clock.sleep(std.time.millis(delay.to_i64()))
+        if fault == .Some(i) { fail Problem { why: "verification failed" } }
+    }
+    if result.is_err() { log.failed = .Some(std.sys.Clock.now()) }
+    log
+}
+
+@tag("simulation")
+test "uneven workers finish in-flight jobs but cannot claim after failure" (seed: u64, mut t: std.Tape) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let files = t.uint_span(3, 48)
+        let fault: Option<u64> = if t.pick(2) == 0 { .None } else { .Some(t.pick(files)) }
+        let cursor = std.sync.Atomic.new(0u64)
+        let slow = t.uint_span(2, 9)
+        let (a, b, c) = all {
+            simulated_batch(cursor, files, 1, fault),
+            simulated_batch(cursor, files, slow, fault),
+            simulated_batch(cursor, files, 2, fault),
+        }
+        let seen = Set.new<u64>()
+        let failed: Option<u64> = .None
+        let last = 0u64
+        for log in [a, b, c] {
+            for (file, start) in log.started {
+                assert file < files && seen.insert(file)
+                last = std.num.max(last, start)
+            }
+            if log.failed is .Some(at) {
+                assert failed.is_none() && fault == .Some(log.started[log.started.len() - 1].0)
+                failed = .Some(at)
+            }
+        }
+        if failed is .Some(at) {
+            assert last <= at
+        } else { assert fault.is_none() && seen.len() == files }
+        assert next_job(cursor, files, 3).is_none()
+    }
+}
