@@ -12,11 +12,29 @@ The [Test workflow](../.github/workflows/test.yml) packages the binary that pass
 
 ## Publish an approved version
 
-Use the artifact from the successful `main` run for the approved commit. Download into an empty directory and run `shasum -a 256 -c SHA256SUMS` there. Check the archive's version and contents. Builds from different SDKs or compression libraries can differ; always use the digest of the bytes being published.
+Pushing a new `vMAJOR.MINOR.PATCH` tag starts [Release](../.github/workflows/release.yml). Only tag a reviewed commit that has passed CI on `main`. For example, after preparing 0.2.3:
 
-Create a GitHub Release at `v<version>` targeting that exact commit. Attach the archive and `SHA256SUMS` and use the matching changelog entry as the release notes. Download the public assets into another empty directory and verify the checksum again.
+```sh
+git fetch origin main
+git show --stat origin/main
+git tag -a v0.2.3 origin/main -m 'Sap 0.2.3'
+git push origin refs/tags/v0.2.3
+```
 
-Then update the URL and SHA-256 in [rtzll/homebrew-tap](https://github.com/rtzll/homebrew-tap)'s `git-sap.rb`. Keep the release assets immutable. With the new formula installed in a test tap, run:
+1. Release checks that the tagged commit is on `main`, the version matches `package.blood` and the changelog has exactly one entry for it. It accepts stable versions only.
+2. The same Test workflow runs on the tagged commit, including the macOS integration suite and archive checks. Release downloads this run's artifact. The release step checks the tag again, verifies the checksum and checks the proposed formula update.
+3. Only the publish job has `contents: write` in Sap. It uses GitHub's short-lived token to publish the archive and `SHA256SUMS` with the changelog entry as release notes. It downloads both files anonymously and compares them byte for byte with the tested files.
+4. The Homebrew job updates just the URL and SHA-256 in [`git-sap.rb`](https://github.com/rtzll/homebrew-tap/blob/main/git-sap.rb) and pushes a commit to the tap. The tap runs [Test git-sap](https://github.com/rtzll/homebrew-tap/actions/workflows/git-sap.yml) on that push. Check **both** workflows before announcing the release.
+
+The tap job uses the `HOMEBREW_TAP_SSH_KEY` secret in Sap's `homebrew-tap` environment. Allow only **tags** matching `v*.*.*` in that environment. The matching write deploy key belongs to `rtzll/homebrew-tap` and can write any file there. Treat permission to push Sap release tags or change the workflow as release authority. For rotation, install a fresh write deploy key on the tap, replace the environment secret with its private key and remove the previous deploy key. Never check either private key into Git.
+
+### Recover a failed run
+
+Use **Re-run failed jobs** in the original run. If a release already exists, the workflow checks its downloads and leaves them in place. The tap update skips an identical formula and rejects downgrades and changed checksums for the same version. A simultaneous tap commit can cause the push to fail; retry the failed job so it starts from the new tip. Never move a published tag or replace release assets. Ship a new patch version if the binary needs fixing.
+
+## Check the public install
+
+With a fresh Homebrew installation:
 
 ```sh
 brew install rtzll/tap/git-sap
