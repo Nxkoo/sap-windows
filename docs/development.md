@@ -15,6 +15,18 @@ git sap -h
 
 The first build needs network access to fetch Blood’s `verify` package. Rebuild `git-sap` after changing the source.
 
+### Shell completions
+
+Homebrew installs completion files in its `share` directory. For Zsh, put `$(brew --prefix)/share/zsh/site-functions` in `fpath` before running `compinit`. Homebrew's `shellenv` normally handles this. For Bash, enable Git's completion and `bash-completion` to load Sap on demand.
+
+For `just install`, the default prefix is `~/.local`. In Zsh, add `fpath=("$HOME/.local/share/zsh/site-functions" $fpath)` before `compinit`. In Bash, source `~/.local/share/bash-completion/completions/git-sap` after Git's completion. Restart the shell after setup.
+
+### Scripting and diagnostics
+
+`git sap new --print-path` and `git sap add --print-path` accept the checkout forms in `git sap -h`. The flag reserves stdout for a single absolute path and newline. Check for exit status zero before using the path. Git and hook output on stdout is suppressed, and diagnostics on stderr remain visible. Sap rejects paths with line breaks and options for which it cannot determine the destination.
+
+`git sap doctor` reports the Git and Sap versions, the worktree's filesystem and whether its Git directory shares the volume. It checks named hook support and counts spares marked ready for the watched branch tip. A checkout validates the spare again. Doctor doesn't write a test file or run a checkout. An unsupported Git configuration or missing repository returns a nonzero status. Optional prewarming can be unavailable while regular checkouts still work.
+
 ## How Sap creates a worktree
 
 Suppose you’ve edited `README.md` and left a large `assets` folder untouched. A new worktree needs the committed README and an independent copy of the assets. Git supplies the README. APFS lets both copies of the assets use the same disk blocks until someone writes to them.
@@ -123,6 +135,8 @@ The file checks use APFS identity, type, permissions, size, nanosecond modificat
 
 `git sap cool` waits for any active refill, removes Sap’s local hook and discards unused private stages. It leaves registered worktrees and branches alone. Run it before changing the watched branch, changing the slot count or moving the executable. Use `SAP_NO_POOL=1` to bypass prewarming for one invocation.
 
+Homebrew hooks use the stable `opt/git-sap/bin/git-sap` path after verifying that it resolves to the running executable. Upgrading and cleaning up old kegs keeps the hook working. When switching installations, run `git sap cool` and then `git sap warm <branch>` with the new executable. If the hook was edited, inspect `git config --local --get-regexp '^hook\.sap-prewarm\.'` before making any changes. Sap leaves modified hooks alone.
+
 ## Safety limits
 
 Sap targets trusted local repositories on Apple Silicon Macs. It uses copy-on-write clones, so the two checkouts have distinct files. No background service or persistent cache is required.
@@ -183,7 +197,7 @@ blood build --release -o git-sap
 )
 ```
 
-With [`just`](https://github.com/casey/just) installed, `just check` runs the steps above with the fixed seeds CI uses. `just stress 42` runs many more simulation seeds and fuzz cases, taking seeds from 42 upward; the coverage-guided `--fuzz` pass takes no seed. Plan on several minutes.
+With [`just`](https://github.com/casey/just) installed, `just check` runs the steps above with the fixed seeds CI uses. `just stress 42` runs many more simulation seeds and fuzz cases, taking seeds from 42 upward; the coverage-guided `--fuzz` pass takes no seed. Plan on several minutes. `just package` builds and [checks the installable archive](release.md).
 
 - [Blood tests](../src/sap_tests.blood) exercise index parsing, path checks, blob verification and the exclusive rename syscall. Generated properties in [CLI arguments](../src/argument_tests.blood), [indexes](../src/index_tests.blood), [checkout policy](../src/policy_tests.blood) and [scheduling](../src/scheduling_tests.blood) also run as `fuzz`-tagged VM targets. Test-only budgets pin zero allocations for path checks, request parsing, link containment, slot names, job scheduling, record reads and attribute-path reuse. [Layer tests](../src/layers_tests.blood) use `MemFs`, `Env.Test` and `Stdio.Capture` for staging, pool records, locks, tracing and destination checks.
 - Run `--guard` and `--asan` as separate native test invocations. CI runs the tape fuzzers and virtual-time simulations separately on the VM. Native deterministic forks run inline.
