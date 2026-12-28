@@ -83,6 +83,37 @@ exec "$REAL_GIT" "$@""#)?
     }
 }
 
+test "a synchronous reference hook can create an included worktree under the parent lock" {
+    provide { std.sys.Host, std.os.Libc } {
+        for value in ["0", "1"] {
+            let tmp = std.r#test.TempDir.with_prefix("sap-register-hook-")?
+            defer tmp.close()?
+            let r = seed(tmp.path())?
+            r.env.insert("SOURCE", r.dir.clone())
+            r.env.insert("SAP_NO_CLONE", value.clone())
+            std.sys.Fs.create_dir("${r.dir}/cache")?
+            put("${r.dir}/cache/object", "built")?
+            // A delegated checkout can update the same ref again on reset.
+            script("${r.dir}/.git/hooks/reference-transaction", r#"[ "$1" = committed ] || exit 0
+while read -r old new ref; do
+    if [ "$ref" = refs/heads/outer ] && [ ! -e "$SOURCE/../nested" ]; then
+        unset $(git rev-parse --local-env-vars) SAP_NO_CLONE
+        exec git -C "$SOURCE" sap new -b nested ../nested --include cache
+    fi
+done"#)?
+            let log = r.trace(["sap", "new", "-b", "outer", "../outer"])?
+            assert !log.contains("waiting for worktree registration")
+            for name in ["outer", "nested"] {
+                let wt = r.at(tmp.join(name)?)
+                assert wt.git(["branch", "--show-current"])?.trim() == name
+                assert wt.git(["status", "--porcelain"])?.is_empty() && wt.rev()? == r.rev()?
+            }
+            assert text(tmp.join("nested/cache/object")?)? == "built"
+            assert matching("${r.dir}/.git", "sap-stage-")?.is_empty()
+        }
+    }
+}
+
 // Model the instant after another Git has written gitdir but has only
 // opened commondir. Use a linked donor so its private Git directory cannot
 // accidentally serve as the lock shared by all worktrees.
