@@ -25,7 +25,16 @@ priv fn unedited_hook(command: str) -> bool {
 
 priv fn branch_tip(ref: str) -> Option<str> needs { std.sys.Process } fails { Problem, std.sys.IoError } {
     let result = output(git(["show-ref", "--hash", "--verify", "--", ref.clone()]))?
-    if exit_code(result.status) != 0 { return .None }
+    if !(result.status is .Code { code: 0 }) {
+        // --verify reports 128 for a missing ref and for other failures.
+        // Only a confirmed deletion may send maintain down the prune-all path.
+        if result.status is .Code { code: 128 } {
+            let probe = output(git(["show-ref", "--exists", "--", ref.clone()]))?
+            if probe.status is .Code { code: 2 } { return .None }
+        }
+        let detail = decode_lossy(move result.stderr).trim()
+        fail Problem { why: if detail.is_empty() { "cannot read $ref" } else { detail } }
+    }
     .Some(one_line(decode_lossy(move result.stdout))?)
 }
 
