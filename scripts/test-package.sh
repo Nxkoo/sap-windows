@@ -1,0 +1,70 @@
+#!/bin/sh
+# Exercise only the files a user gets, outside the source checkout.
+set -eu
+root=$(pwd -P)
+version=$(sed -n 's/^ *version: "\(.*\)"$/\1/p' package.blood)
+name="git-sap-$version-macos-arm64"
+(
+    cd dist
+    shasum -a 256 -c SHA256SUMS
+    grep -Fqx "$(shasum -a 256 "$name.tar.gz")" SHA256SUMS
+)
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+cd "$tmp"
+tar -xzf "$root/dist/$name.tar.gz"
+prefix="$(pwd -P)/$name"
+cmp "$root/git-sap" "$prefix/bin/git-sap"
+for notice in LICENSE THIRD_PARTY_NOTICES.txt THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt; do
+    test -s "$prefix/$notice"
+done
+export PATH="$prefix/bin:$PATH" HOME="$prefix" LC_ALL=C
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0
+export MANPATH="$prefix/share/man:" PAGER=cat GIT_PAGER=cat MANPAGER=cat
+test "$(command -v git-sap)" = "$prefix/bin/git-sap"
+test "$(git sap --version)" = "git-sap $version"
+git sap -h >short
+grep -q -- '--print-path' short
+mandoc -T lint -W warning "$prefix/share/man/man1/git-sap.1"
+git sap --help >long
+git help sap >manual
+grep -q 'GIT-SAP(1)' long
+cmp long manual
+export SAP_SHARE="$prefix/share"
+/bin/bash --noprofile --norc -ec '
+    source "$SAP_SHARE/bash-completion/completions/git-sap"
+    COMP_WORDS=(git-sap new --pri)
+    COMP_CWORD=2
+    _sap_direct
+    test "${COMPREPLY[*]}" = "--print-path"
+'
+/bin/zsh -fe -c '
+    fpath=("$SAP_SHARE/zsh/site-functions" $fpath)
+    autoload -Uz compinit
+    compinit -D -u
+    [[ $_comps[git-sap] == _git-sap ]]
+    compadd() { [[ " $* " == *" doctor "* ]] }
+    words=(git sap doc)
+    CURRENT=2
+    emulate ksh -c _git_sap
+    [[ $_ret == 0 ]]
+'
+git init -q --template= -b main orchard
+cd orchard
+printf 'target/\n' >.gitignore
+git add .gitignore
+git -c user.name=Sap -c user.email=sap@example.org commit -qm seed
+mkdir target
+printf 'original\n' >target/data
+git sap doctor >../doctor
+grep -q 'Filesystem: apfs' ../doctor
+path=$(git sap new -b fix --print-path --include target)
+test "$path" = "$(pwd -P)-fix"
+test "$(cat "$path/target/data")" = original
+printf 'copy\n' >"$path/target/data"
+test "$(cat target/data)" = original
+git sap list --porcelain >../list
+grep -Fqx "worktree $path" ../list
+git sap remove "$path"
+test ! -e "$path"
+echo "Verified $name"

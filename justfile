@@ -2,7 +2,7 @@
 default:
     @just --list
 
-# Run every CI step, with the fixed seeds CI uses
+# Run CI's source checks, with the fixed seeds CI uses
 check:
     blood pkg fetch
     blood check
@@ -34,3 +34,8 @@ build:
 # Install the binary, manual and shell completions for local use
 install prefix=(env("HOME") / ".local"): build
     sh scripts/install.sh {{quote(prefix)}}
+
+# Create and test a macOS archive in dist/ without publishing it
+package: build
+    python3 scripts/package.py
+    sh scripts/test-package.sh
