@@ -1,6 +1,6 @@
 namespace sap
 
-priv const VERSION: str = "0.2.1"
+priv const VERSION: str = "0.2.2"
 
 priv const HELP: str = """
 git sap — Copy-on-write Git worktrees for macOS
