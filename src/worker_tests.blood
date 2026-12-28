@@ -72,15 +72,18 @@ test "the real job cursor conforms to every claim and failure in an uneven plan"
 
 priv struct WorkerLog { started: Vec<(u64, u64)> = [], failed: Option<u64> = .None }
 
-priv fn simulated_batch(cursor: std.sync.Atomic<u64>, files: u64, delay: u64, fault: Option<u64>)
+// Two events can have the same timestamp. Number them in scheduler order
+// so even an extra claim in the same virtual millisecond is visible.
+priv fn simulated_batch(cursor: std.sync.Atomic<u64>, events: std.sync.Atomic<u64>,
+                        files: u64, delay: u64, fault: Option<u64>)
     -> WorkerLog needs { std.sys.Clock } {
     let log = WorkerLog {}
     let result = try run_jobs(cursor, files, 3) { i =>
-        log.started.push((i, std.sys.Clock.now()))
+        log.started.push((i, events.fetch_add(1, .Relaxed)))
         std.sys.Clock.sleep(std.time.millis(delay.to_i64()))
         if fault == .Some(i) { fail Problem { why: "verification failed" } }
     }
-    if result.is_err() { log.failed = .Some(std.sys.Clock.now()) }
+    if result.is_err() { log.failed = .Some(events.fetch_add(1, .Relaxed)) }
     log
 }
 
@@ -90,16 +93,18 @@ test "uneven workers finish in-flight jobs but cannot claim after failure" (seed
         let files = t.uint_span(3, 48)
         let fault: Option<u64> = if t.pick(2) == 0 { .None } else { .Some(t.pick(files)) }
         let cursor = std.sync.Atomic.new(0u64)
+        let events = std.sync.Atomic.new(0u64)
         let slow = t.uint_span(2, 9)
         let (a, b, c) = all {
-            simulated_batch(cursor, files, 1, fault),
-            simulated_batch(cursor, files, slow, fault),
-            simulated_batch(cursor, files, 2, fault),
+            simulated_batch(cursor, events, files, 1, fault),
+            simulated_batch(cursor, events, files, slow, fault),
+            simulated_batch(cursor, events, files, 2, fault),
         }
         let seen = Set.new<u64>()
         let failed: Option<u64> = .None
         let last = 0u64
         for log in [a, b, c] {
+            assert !log.started.is_empty()
             for (file, start) in log.started {
                 assert file < files && seen.insert(file)
                 last = std.num.max(last, start)
@@ -110,7 +115,7 @@ test "uneven workers finish in-flight jobs but cannot claim after failure" (seed
             }
         }
         if failed is .Some(at) {
-            assert last <= at
+            assert last < at
         } else { assert fault.is_none() && seen.len() == files }
         assert next_job(cursor, files, 3).is_none()
     }
