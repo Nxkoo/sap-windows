@@ -101,6 +101,8 @@ priv fn options_round_trip(mut t: std.Tape) -> bool {
     let pool = ["cache", "web/cache", "a/b", "node_modules", "x y", "λ"]
     let dirs: Vec<str> = []
     let includes: Vec<Vec<str>> = []
+    let print_path = t.pick(2) == 1
+    if print_path { includes.push(["--print-path"]) }
     let wanted = t.uint_span(0, 4)
     for _ in 0..wanted {
         let name = pool[t.pick(pool.len())]
@@ -134,8 +136,8 @@ priv fn options_round_trip(mut t: std.Tape) -> bool {
     for unit in move base {
         for word in move unit { expected_args.push(move word) }
     }
-    let (args, selected, start) = split_options(words) ?? return false
-    args == expected_args && selected == dirs && start == from_rev
+    let (args, selected, start, print) = split_options(words) ?? return false
+    args == expected_args && selected == dirs && start == from_rev && print == print_path
 }
 
 test "checkout options preserve Git tokens and normalize includes" {

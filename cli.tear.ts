@@ -1,5 +1,6 @@
 import { assert, choice, expect, host, test, type Choice } from "@anomaly/tear/mbt"
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import { resolve } from "node:path"
 
 function repository(dir: string) {
   const base = mkdtempSync(`${realpathSync(dir)}/trial-`)
@@ -163,12 +164,13 @@ function openBranches(dir: string) {
       switch (a.op) {
         case "branch": {
           const start = { HEAD: [], "origin/main": ["--from", "origin/main"], "HEAD~1": [target, "HEAD~1"] }[a.from]
-          return run("sap", "new", "-b", "feature/auth", ...start, "--include", "cache").success
+          const p = run("sap", "new", "-b", "feature/auth", ...start, "--include", "cache", "--print-path")
+          return p.success && p.stdout.toString() === `${resolve(cwd, target)}\n`
         }
         case "move-origin": return run("update-ref", "refs/remotes/origin/main", ids[a.to]).success
         case "missing": {
-          const p = run("sap", "new", "-b", "feature/auth", target, "origin/main", "--include=cache", "--include=missing")
-          return p.exitCode === 1 && p.stderr.toString().includes("--include") && p.stderr.toString().includes("missing")
+          const p = run("sap", "new", "-b", "feature/auth", target, "origin/main", "--include=cache", "--include=missing", "--print-path")
+          return p.exitCode === 1 && !p.stdout.length && p.stderr.toString().includes("--include") && p.stderr.toString().includes("missing")
         }
         case "remove": return run("sap", "remove", target).success
         case "reopen": return run("sap", "add", "--include=cache/", target, "feature/auth").success

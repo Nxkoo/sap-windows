@@ -20,7 +20,7 @@ test "recognize checkout forms and preserve explicit revisions" {
     assert request(["-b", "-invalid", "../wt"]).is_none()
     assert request(["../wt", "HEAD", "extra"]).is_none()
     assert request(["-b", "feature/auth", "../wt", "origin/main"]) is .Some(Request {
-        path: "../wt", start: .Revision("origin/main"),
+        path: "../wt", start: .Revision("origin/main"), ..
     })
     assert request(["--detach", "../wt"]) is .Some(Request { start: .Head, .. })
     assert request(["-b", "topic", "../wt"]) is .Some(Request { start: .Head, .. })
@@ -41,18 +41,18 @@ test "recognize checkout forms and preserve explicit revisions" {
 }
 
 test "strip repeated include options, preserving Git operands" {
-    let (args, dirs, start) = split_options(["--include", "web/cache/", "-b", "demo", "--include=other dir"])?
+    let (args, dirs, start, _) = split_options(["--include", "web/cache/", "-b", "demo", "--include=other dir"])?
     assert args == ["-b", "demo"]
     assert dirs == ["web/cache", "other dir"]
     assert start.is_none()
-    let (literal, none, no_start) = split_options(["--", "--include", "--from=main"])?
-    assert literal == ["--", "--include", "--from=main"]
+    let (literal, none, no_start, print) = split_options(["--", "--include", "--from=main", "--print-path"])?
+    assert literal == ["--", "--include", "--from=main", "--print-path"] && !print
     assert none.is_empty() && no_start.is_none()
-    let (lock, empty, _) = split_options(["--lock", "--reason", "--include", "../wt"])?
+    let (lock, empty, _, _) = split_options(["--lock", "--reason", "--include", "../wt"])?
     assert lock == ["--lock", "--reason", "--include", "../wt"]
     assert empty.is_empty()
     for flag in ["-b", "-B", "--reason"] {
-        let (git_args, selected, _) = split_options([
+        let (git_args, selected, _, _) = split_options([
             flag.clone(), "--", "--include=cache/", "--", "--include=literal", "--include",
         ])?
         assert git_args == [flag.clone(), "--", "--", "--include=literal", "--include"]
@@ -70,13 +70,13 @@ test "strip repeated include options, preserving Git operands" {
 }
 
 test "from selects one start point for an inferred sibling" {
-    let (args, dirs, start) = split_options(["-b", "demo", "--from", "main", "--include=cache"])?
+    let (args, dirs, start, _) = split_options(["-b", "demo", "--from", "main", "--include=cache"])?
     assert args == ["-b", "demo"] && dirs == ["cache"] && start is .Some("main")
-    let (early, _, remote) = split_options(["--from=origin/main", "-b", "demo"])?
+    let (early, _, remote, _) = split_options(["--from=origin/main", "-b", "demo"])?
     assert early == args && remote is .Some("origin/main")
-    let (positional, _, implicit) = split_options(["-b", "demo", "main"])?
+    let (positional, _, implicit, _) = split_options(["-b", "demo", "main"])?
     assert positional == ["-b", "demo", "main"] && implicit.is_none()
-    let (lock, _, reason) = split_options(["--lock", "--reason", "--from", "../wt"])?
+    let (lock, _, reason, _) = split_options(["--lock", "--reason", "--from", "../wt"])?
     assert lock == ["--lock", "--reason", "--from", "../wt"] && reason.is_none()
     let invalid: Vec<Vec<str>> = [
         ["--from", "main"], ["-d", "../wt", "--from=main"], ["-b", "demo", "--from"],

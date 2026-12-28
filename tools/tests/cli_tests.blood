@@ -61,6 +61,35 @@ test "doctor reports APFS, Git configuration and the live pool without claiming 
     }
 }
 
+test "print-path emits a single absolute path after native and delegated adds" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("sap-path-")?
+        defer tmp.close()?
+        let r = seed(tmp.path())?
+        let root = std.sys.Fs.resolve(r.dir)?
+        let from = r.at("${r.dir}/dir")
+        let path = from.git(["sap", "new", "--print-path", "-b", "feature/auth", "--from", "main"])?
+        assert path == "$root-feature-auth\n"
+        assert text("$root-feature-auth/file")? == "one\n"
+        let again = execute(from.command("git", ["sap", "new", "-b", "feature/auth", "--print-path"]), true)?
+        assert again.stdout.is_empty()
+        let parent = std.sys.Fs.resolve(tmp.path())?
+        script("${r.dir}/.git/hooks/post-checkout", "echo progress; echo diagnostic >&2")?
+        let delegated = execute(from.command("git", ["sap", "add", "-d", "../../new λ", "--print-path"]))?
+        assert delegated.stdout == "$parent/new λ\n"
+        assert delegated.stderr.contains("diagnostic")
+        assert text("$parent/new λ/file")? == "one\n"
+        for arg in ["../bad\npath", "../bad\rpath", "--force"] {
+            let bad = execute(r.command("git", ["sap", "new", "-b", "invalid", arg.clone(), "--print-path"]), true)?
+            assert bad.stdout.is_empty() && bad.stderr.contains("--print-path")
+            assert r.git(["branch", "--list", "invalid"])?.is_empty()
+        }
+        script("${r.dir}/.git/hooks/post-checkout", "echo before-error; exit 1")?
+        let failed = execute(r.command("git", ["sap", "new", "-d", "../failed", "--print-path"]), true)?
+        assert failed.stdout.is_empty()
+    }
+}
+
 test "reopen a branch after removing its worktree" {
     provide { std.sys.Host, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sap-reopen-")?
