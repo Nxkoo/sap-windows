@@ -70,6 +70,7 @@ function open(dir: string) {
           .map(s => s.slice("branch refs/heads/".length)).sort(),
         note: existsSync(note) ? readFileSync(note, "utf8") : null,
         sourceIntact: sourceIntact(),
+        stages: readdirSync(`${cwd}/.git`).filter(name => name.startsWith("sap-stage-")),
       }
     },
   }
@@ -118,6 +119,7 @@ export default test<Action, State, { repo: typeof repo }>({
     expect(actual.active, "listed-branches").toEqual(s.active ? ["main", s.active].sort() : ["main"])
     expect(actual.note, "worktree-contents").toEqual(s.active ? (s.dirty ? "edited" : "committed") : null)
     assert(actual.sourceIntact, "source-intact")
+    expect(actual.stages, "no-leaked-stage").toEqual([])
     if (s.dirty) collect("dirty")
     if (s.created.length > 1 && !s.active) collect("removed")
     if (s.created.length === 3) collect("both-branches")
@@ -128,7 +130,7 @@ export default test<Action, State, { repo: typeof repo }>({
 // invoking worktree's ignored files, even if the upstream has since moved.
 type Tip = "base" | "tip"
 type BranchAction =
-  | { op: "branch", from: "origin/main" | "HEAD~1" }
+  | { op: "branch", from: "origin/main" | "HEAD~1" | "HEAD" }
   | { op: "move-origin", to: Tip }
   | { op: "missing" | "remove" | "reopen" | "change-source" | "change-copy" }
 type BranchState = {
@@ -150,7 +152,7 @@ function openBranches(dir: string) {
   git("update-ref", "refs/remotes/origin/main", ids.base)
   const sourceIntact = dirtySource()
   const source = `${cwd}/cache/data`
-  const target = "../topic"
+  const target = path
   const copy = `${cwd}/${target}/cache/data`
   mkdirSync(`${cwd}/cache`)
   let version = 0
@@ -159,7 +161,10 @@ function openBranches(dir: string) {
     close,
     act(a: BranchAction) {
       switch (a.op) {
-        case "branch": return run("sap", "new", "-b", "feature/auth", target, a.from, "--include", "cache").success
+        case "branch": {
+          const start = { HEAD: [], "origin/main": ["--from", "origin/main"], "HEAD~1": [target, "HEAD~1"] }[a.from]
+          return run("sap", "new", "-b", "feature/auth", ...start, "--include", "cache").success
+        }
         case "move-origin": return run("update-ref", "refs/remotes/origin/main", ids[a.to]).success
         case "missing": {
           const p = run("sap", "new", "-b", "feature/auth", target, "origin/main", "--include=cache", "--include=missing")
@@ -210,7 +215,8 @@ export const branching = test<BranchAction, BranchState, { repo: typeof history 
       options.push(choice({ op: "reopen" }, 5))
     } else {
       options.push(choice({ op: "branch", from: "origin/main" }, 5),
-        choice({ op: "branch", from: "HEAD~1" }, 2), choice({ op: "missing" }, 4))
+        choice({ op: "branch", from: "HEAD~1" }, 2), choice({ op: "missing" }, 4),
+        choice({ op: "branch", from: "HEAD" }, 2))
     }
     return options
   },
@@ -220,7 +226,8 @@ export const branching = test<BranchAction, BranchState, { repo: typeof history 
     s.last = a.op
     switch (a.op) {
       case "branch":
-        s.branch = a.from === "origin/main" ? { at: s.origin, upstream: a.from } : { at: "base", upstream: "" }
+        s.branch = a.from === "origin/main" ? { at: s.origin, upstream: a.from }
+          : { at: a.from === "HEAD" ? "tip" : "base", upstream: "" }
         s.copy = String(s.source)
         break
       case "move-origin": s.origin = a.to; break
@@ -246,7 +253,10 @@ export const branching = test<BranchAction, BranchState, { repo: typeof history 
     expect(actual.source, "source-cache").toEqual(String(s.source))
     expect(actual.copy, "included-cache").toEqual(s.copy)
     expect(actual.stages, "no-leaked-stage").toEqual([])
-    if (s.last === "branch") collect(s.branch?.upstream ? "remote" : "ancestor")
+    if (s.last === "branch" && s.branch) {
+      if (s.branch.upstream) collect("remote")
+      else collect(s.branch.at === "tip" ? "head" : "ancestor")
+    }
     if (s.last === "branch" && s.rejected) collect("created-after-rejection")
     if (s.last === "reopen" && s.branch?.upstream && s.branch.at !== s.origin) collect("reopened-after-move")
     if (s.last === "change-source" && active) collect("updated-source")
