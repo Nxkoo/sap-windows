@@ -102,3 +102,87 @@ test "claim history rejects a duplicate hit and a premature miss" {
         spec.try_linearizable(move calls, name: "impossible").assert_violated()
     }
 }
+
+// Generate histories longer than the finite model. A generation names a
+// particular directory: refilling the same slot must never reuse that name.
+priv fn slot_history(mut t: std.Tape, mut reach: verify.ReachTracker) -> verify.Check
+    needs { std.sys.Fs, StageFs, std.sim.Disk } fails { std.sys.IoError, Problem } {
+    let _ = std.sim.Disk.run(.Reset)?
+    let slots = t.uint_span(1, 5)
+    let waiting: Vec<Option<u64>> = Vec.filled(slots, .None)
+    let claimed: Vec<u64> = []
+    make_private("/pool")?
+    std.sys.Fs.create_dir("/pool/building-foreign")?
+    std.sys.write_text("/pool/building-foreign/file", "mine")?
+    for generation in 0..24 {
+        let i = t.pick(slots)
+        let slot = "/pool/slot-$i"
+        match t.pick(5) {
+            0 | 1 if waiting[i].is_none() => {
+                ready_slot(slot, "tip", generation)?
+                waiting[i] = .Some(generation)
+            },
+            2 => {
+                let building = "/pool/building-$generation"
+                make_private(building)?
+                prune("/pool", .Some("tip"), slots)?
+                if std.sys.Fs.exists(building)? {
+                    return verify.Check.fail("prune", .Custom("leak"), building)
+                }
+            },
+            3 => {
+                prune("/pool", .None)?
+                for j in 0..slots { waiting[j] = .None }
+            },
+            _ => {
+                let dest = "/claim-${claimed.len()}"
+                let hit = claim_ready("/pool", slots, "tip", dest)?
+                let _ = reach.sometimes("claimed", hit)
+                let _ = reach.sometimes("depleted", !hit)
+                if hit {
+                    let record = small_text("$dest/ready") ?? ""
+                    let id = std.num.parse_u64(record.strip_prefix("tip ") ?? "") ?? generation
+                    let found = false
+                    for j in 0..slots {
+                        if waiting[j] == .Some(id) { waiting[j] = .None; found = true }
+                    }
+                    if !found { return verify.Check.fail("claim", .Custom("unknown generation"), record) }
+                    claimed.push(id)
+                } else {
+                    for pending in waiting {
+                        if pending.is_some() { return verify.Check.fail("claim", .Custom("lost slot"), dest) }
+                    }
+                }
+            },
+        }
+        for j in 0..slots {
+            let path = "/pool/slot-$j"
+            let ok = if waiting[j] is .Some(id) {
+                record_matches("$path/ready", "tip $id")
+            } else { !std.sys.Fs.exists(path)? }
+            if !ok { return verify.Check.fail("inventory", .Custom("wrong slot"), path) }
+        }
+    }
+    let _ = reach.sometimes("reuse after depletion", claimed.len() > slots)
+    for i in 0..claimed.len() {
+        if !record_matches("/claim-$i/ready", "tip ${claimed[i]}") {
+            return verify.Check.fail("claim", .Custom("private stage changed"), "claim $i")
+        }
+    }
+    if !record_matches("/pool/building-foreign/file", "mine") {
+        return verify.Check.fail("prune", .Custom("foreign directory changed"), "building-foreign")
+    }
+    .Pass
+}
+
+test "replayable pool histories preserve every private claim across repair and cooling" {
+    provide { std.sim.SimDisk, std.sys.SimFs, MemoryStages, std.sys.Clock.Fixed } {
+        let proof = verify.simulate("slot_history", .{ trials: 64 }) { mut t, mut reach =>
+            slot_history(mut t, mut reach) catch {
+                std.sys.IoError { path, kind } => verify.Check.fail("filesystem", .Custom(kind.message()), path),
+                Problem { why } => verify.Check.fail("prune", .Custom("failed"), why),
+            }
+        }
+        proof.assert_ok()
+    }
+}
