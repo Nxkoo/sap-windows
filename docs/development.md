@@ -177,6 +177,8 @@ blood build --release -o git-sap
 )
 ```
 
+With [`just`](https://github.com/casey/just) installed, `just check` runs the steps above with the fixed seeds CI uses. `just stress 42` runs many more simulation seeds and fuzz cases, taking seeds from 42 upward; the coverage-guided `--fuzz` pass takes no seed. Plan on several minutes.
+
 - [Blood tests](../src/sap_tests.blood) exercise index parsing, path checks, blob verification and the exclusive rename syscall. Generated properties in [CLI arguments](../src/argument_tests.blood), [indexes](../src/index_tests.blood), [checkout policy](../src/policy_tests.blood) and [scheduling](../src/scheduling_tests.blood) also run as `fuzz`-tagged VM targets. Test-only budgets pin zero allocations for path checks, request parsing, link containment, slot names, job scheduling, record reads and attribute-path reuse. [Layer tests](../src/layers_tests.blood) use `MemFs`, `Env.Test` and `Stdio.Capture` for staging, pool records, locks, tracing and destination checks.
 - Run `--guard` and `--asan` as separate native test invocations. CI runs the tape fuzzers and virtual-time simulations separately on the VM. Native deterministic forks run inline.
 - [Integration tests](../tools/tests) exercise `./git-sap` in disposable repositories. Rebuild the executable first. Disable cached test results because the binary and Git can change independently of the tests.
