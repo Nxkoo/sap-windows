@@ -4,7 +4,7 @@ namespace sap
 // Model one slot, two builds and one branch advance. A generation identifies
 // the directory itself; a replacement at the same path is a different spare.
 @derive(Copy, Eq, Hash)
-priv enum Slot { Empty, Building, Ready, Damaged }
+priv enum Slot { Empty, Building, Checked, Ready, Damaged }
 
 @derive(Copy, Eq, Hash)
 priv struct Claim { generation: u8, matches: bool, intact: bool }
@@ -19,12 +19,12 @@ priv struct PoolState {
     slot: Slot = .Empty,
     generation: u8 = 0,
     built_after_advance: bool = false,
-    published_stale: bool = false,
+    ignored_mismatch: bool = false,
     readers: [Reader; 2] = [.Idle; 2],
 }
 
 @derive(Copy)
-priv enum PoolStep { Build, Publish, Advance, Damage, Cool, Observe(u64), Take(u64), Validate(u64) }
+priv enum PoolStep { Build, Recheck, Publish, Advance, Damage, Cool, Observe(u64), Take(u64), Validate(u64), Wait }
 
 @derive(Copy)
 priv enum Mutation { None, CopyInsteadOfRename, SkipTipCheck, TrustName, TrustContents }
@@ -36,13 +36,15 @@ impl verify.Named<PoolStep> for PoolModel {
     fn action_name(_m: PoolModel, a: PoolStep) -> str {
         match a {
             .Build => "prepare replacement",
-            .Publish => "recheck tip and publish",
+            .Recheck => "recheck tip",
+            .Publish => "publish checked spare",
             .Advance => "advance branch",
             .Damage => "edit waiting spare",
             .Cool => "cool pool",
             .Observe(i) => "reader $i checks ready record",
             .Take(i) => "reader $i claims directory",
             .Validate(i) => "reader $i validates private stage",
+            .Wait => "scheduler delays pending work",
         }
     }
 }
@@ -64,7 +66,7 @@ impl verify.Model<PoolState, PoolStep> for PoolModel {
         if s.enabled {
             if !s.advanced { out.push(.Advance) }
             // Cooling and refilling take the same lock. Readers never take it.
-            if s.slot is .Building { out.push(.Publish) } else {
+            if s.slot is .Building { out.push(.Recheck) } else if s.slot is .Checked { out.push(.Publish) } else {
                 out.push(.Cool)
                 if s.generation < 2 && (s.slot is .Empty || s.built_after_advance != s.advanced) {
                     out.push(.Build)
@@ -81,6 +83,7 @@ impl verify.Model<PoolState, PoolStep> for PoolModel {
                 _ => {},
             }
         }
+        out.push(.Wait)
     }
 
     fn step(m: PoolModel, s: PoolState, a: PoolStep) -> Option<PoolState> {
@@ -91,11 +94,15 @@ impl verify.Model<PoolState, PoolStep> for PoolModel {
                 next.built_after_advance = s.advanced
                 next.slot = .Building
             },
-            .Publish => {
+            .Recheck => {
                 let stale = s.built_after_advance != s.advanced
-                next.slot = if stale && !(m.mutation is .SkipTipCheck) { .Empty } else { .Ready }
-                next.published_stale = stale && next.slot is .Ready
+                next.slot = if stale && !(m.mutation is .SkipTipCheck) { .Empty } else { .Checked }
+                next.ignored_mismatch = stale && next.slot is .Checked
             },
+            // A ref can advance after recheck. Readers still check the
+            // requested commit, even if they observed an earlier generation.
+            .Publish => next.slot = .Ready,
+            .Wait => {},
             .Advance => next.advanced = true,
             .Damage => next.slot = .Damaged,
             .Cool => { next.enabled = false; next.slot = .Empty },
@@ -120,7 +127,7 @@ impl verify.Model<PoolState, PoolStep> for PoolModel {
     }
 
     fn check(_m: PoolModel, s: PoolState, mut broken: Vec<verify.FailureId>) {
-        if s.published_stale { broken.push(verify.FailureId.invariant("publish", .Custom("stale build"))) }
+        if s.ignored_mismatch { broken.push(verify.FailureId.invariant("publish", .Custom("stale build"))) }
         if held(s.readers[0]) is .Some(id) && held(s.readers[1]) == .Some(id) {
             broken.push(verify.FailureId.invariant("claim", .Custom("double claim")))
         }
@@ -133,9 +140,47 @@ impl verify.Model<PoolState, PoolStep> for PoolModel {
     }
 }
 
+// Once started, each operation gets a turn if it remains runnable. No
+// fairness assumption requires an idle client to start a new operation.
+@derive(Copy, Eq)
+priv enum Participant { Writer, Reader(u64) }
+
+impl verify.Temporal<PoolState, PoolStep, Participant, Participant> for PoolModel {
+    fn holds(_m: PoolModel, who: Participant, s: PoolState) -> bool {
+        match who {
+            .Writer => !(s.slot is .Building | .Checked),
+            .Reader(i) => !(s.readers[i] is .Observed(_) | .Private(_)),
+        }
+    }
+
+    fn law(_m: PoolModel, a: PoolStep) -> Option<Participant> {
+        match a {
+            .Recheck | .Publish => .Some(.Writer),
+            .Take(i) | .Validate(i) => .Some(.Reader(i)),
+            _ => .None,
+        }
+    }
+
+    fn law_bit(_m: PoolModel, who: Participant) -> u8 {
+        match who { .Writer => 0, .Reader(i) => 1 + i.to_u8() }
+    }
+
+    fn properties(_m: PoolModel, mut props: Vec<verify.Property<Participant>>,
+                  mut fair: Vec<verify.Fairness<Participant>>) {
+        for who in [Participant.Writer, Participant.Reader(0), Participant.Reader(1)] {
+            props.push(.AlwaysEventually { pred: who })
+            fair.push(.Weak { law: who })
+        }
+    }
+}
+
 test "prewarm publication, exclusive claim and validation survive racing readers" {
     let safe = verify.spec<PoolModel, PoolState, PoolStep>(PoolModel { mutation: .None })
-    let _ = safe.explore(.{ name: "prewarm" })
+    let graph = safe.explore(.{ name: "prewarm" })
+    safe.liveness(graph, name: "pending operations finish")
+    let pending: Vec<verify.Property<Participant>> = [.AlwaysEventually { pred: .Reader(0) }]
+    let unfair: Vec<verify.Fairness<Participant>> = []
+    safe.try_liveness_of(graph, pending, unfair, name: "starved reader").assert_violated()
     safe.campaign(name: "prewarm", trials: 32, max_steps: 16)
     for (mutation, op, reason) in [
         (Mutation.CopyInsteadOfRename, "claim", "double claim"),
