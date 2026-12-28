@@ -93,6 +93,8 @@ test "occupied destinations survive and rejected adds create no branch" {
         std.sys.Fs.make_dir_all(dst)?
         put("$dst/keep", "mine")?
         let _ = r.reject(["sap", "new", "-d", dst.clone()])?
+        let _ = r.reject(["sap", "new", dst.clone()])?
+        assert r.git(["branch", "--list", "occupied"])?.is_empty()
         std.sys.Fs.symlink("missing", link)?
         for path in [dst.clone(), "$dst/keep", link.clone()] {
             let _ = r.reject(["sap", "add", "-b", "retry", path.clone(), "HEAD"])?

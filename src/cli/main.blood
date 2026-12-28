@@ -73,18 +73,27 @@ priv fn shortcut(branch: str, revision: Option<str>) -> (str, Discovery)
     (path, found)
 }
 
-// Git can create a branch before rejecting an occupied path. Reject known
-// collisions before delegating. Only use an existing empty directory when
-// the caller explicitly picked it. Git still arbitrates concurrent adds.
-priv fn check_destination(path: str, inferred: bool)
+// Git can create a branch before rejecting an occupied path. Only an
+// explicit path delegated to Git may reuse an existing empty directory.
+priv fn check_destination(path: str, require_new: bool)
     needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
     if path.is_empty() { fail Problem { why: "expected a worktree path" } }
     if !std.sys.Fs.exists(path)? { return }
-    if !inferred && std.sys.Fs.lstat(path)?.kind is .Dir {
+    if !require_new && std.sys.Fs.lstat(path)?.kind is .Dir {
         let contents = std.sys.Fs.list_lossless(path)?
         if contents.entries.is_empty() && contents.invalid.is_empty() { return }
     }
     fail Problem { why: "$path already exists. Choose a different path with git sap new -b <branch> <path>." }
+}
+
+priv fn check_branch_destination(args: Vec<str>, inferred: bool)
+    needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if args[0] == "-b" && args.len() >= 3 && args.len() <= 4 && !args[2].starts_with("-") {
+        check_destination(args[2], inferred)?
+    } else if args.len() == 1 && !args[0].starts_with("-") {
+        // With just a path Git can create a branch named after the folder.
+        check_destination(args[0], false)?
+    }
 }
 
 @derive(Copy)
@@ -219,17 +228,15 @@ priv fn add(move words: Vec<str>) -> u8 needs { Checkout } fails { std.sys.IoErr
     }
     let timings = timer(enabled("SAP_PROFILE"))
     let found: Discovery = .Pending
-    if args[0] == "-b" && args.len() >= 2 && args.len() <= 4 {
-        let inferred = args.len() == 2
-        if inferred {
-            let (path, info) = shortcut(args[1], start)?
-            found = move info
-            args.push(move path)
-            if move start is .Some(rev) { args.push(move rev) }
-        }
-        if !args[2].starts_with("-") { check_destination(args[2], inferred)? }
-        if inferred { std.sys.Stdio.eprintln("sap: ${args[2]}") }
+    let inferred = args[0] == "-b" && args.len() == 2
+    if inferred {
+        let (path, info) = shortcut(args[1], start)?
+        found = move info
+        args.push(move path)
+        if move start is .Some(rev) { args.push(move rev) }
     }
+    check_branch_destination(args, inferred)?
+    if inferred { std.sys.Stdio.eprintln("sap: ${args[2]}") }
     if enabled("SAP_NO_CLONE") {
         if !dirs.is_empty() { fail Problem { why: "--include requires cloning; SAP_NO_CLONE=1 is set" } }
         trace("git worktree add (SAP_NO_CLONE=1)")
@@ -240,7 +247,7 @@ priv fn add(move words: Vec<str>) -> u8 needs { Checkout } fails { std.sys.IoErr
     } else {
         trace("git worktree add (unsupported options or revision)")
     }
-    delegated_add(args)?
+    delegated_add(args, inferred)?
 }
 
 pub fn main() -> u8 {

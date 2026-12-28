@@ -163,7 +163,7 @@ priv fn registration_lock(common: str, watcher: std.sys.SignalWatcher)
 
 // A delegated checkout still registers a worktree. Outside a repository,
 // preserve Git's own diagnostics and exit code.
-priv fn delegated_add(args: Vec<str>) -> u8 needs { Checkout } fails { std.sys.IoError } {
+priv fn delegated_add(args: Vec<str>, inferred: bool) -> u8 needs { Checkout } fails { Problem, std.sys.IoError } {
     let common = capture(git(["rev-parse", "--path-format=absolute", "--git-common-dir"])) ?? return worktree("add", args)?
     let path = one_line(common) ?? return worktree("add", args)?
     let (fd, key) = {
@@ -175,6 +175,7 @@ priv fn delegated_add(args: Vec<str>) -> u8 needs { Checkout } fails { std.sys.I
         }
     }
     defer std.sys.Fs.close_quiet(move fd)
+    check_branch_destination(args, inferred)?
     worktree("add", args, .Normal, key)?
 }
 
@@ -240,6 +241,9 @@ priv fn create(req: Request, args: Vec<str>, dirs: Vec<str>, watcher: std.sys.Si
         // under the lock: a fetch or commit can also happen while we wait.
         let (fd, key) = registration_lock(repo.common, watcher)?
         errdefer std.sys.Fs.close_quiet(move fd)
+        // Another add may have won the path after preflight. Its .git
+        // belongs to the winner, so our whole stage is still disposable.
+        check_destination(req.path.to_owned(), true)?
         // Pass the original argument to Git for branch and upstream handling.
         if !dirs.is_empty() || req.start is .Revision(_) {
             if inspect(".", req.start)?.commit != repo.commit {

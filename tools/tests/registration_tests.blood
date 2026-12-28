@@ -143,6 +143,62 @@ test "registration waits for a complete sibling before creating a branch" {
     }
 }
 
+// Hold both processes after preflight. Whichever acquires the lock first
+// must be the only one to ask Git for a branch at this destination.
+test "simultaneous adds to one destination leave one branch and no private stage" {
+    provide { std.sys.Host, std.os.Libc } {
+        let binary = std.sys.Fs.resolve("../git-sap")?
+        for mode in ["include", "explicit", "delegate"] {
+            let tmp = std.r#test.TempDir.with_prefix("sap-register-collision-")?
+            defer tmp.close()?
+            let r = seed(tmp.path())?
+            let common = "${r.dir}/.git"
+            let dest = "${r.dir}-feature-auth"
+            std.sys.Fs.create_dir("${r.dir}/cache")?
+            put("${r.dir}/cache/object", "built")?
+            let index = std.sys.Fs.read("$common/index")?
+            let lock = std.sys.Fs.open(common, .Read)?
+            defer std.sys.Fs.close_quiet(move lock)
+            std.sys.Fs.lock(lock, .Exclusive)?
+            let args: Vec<str> = ["new", "-b", "feature/auth"]
+            if mode == "explicit" { args.push(dest.clone()) }
+            if mode == "include" { args.append_move(["--include", "cache"]) }
+            if mode == "delegate" { r.env.insert("SAP_NO_CLONE", "1") }
+            let first = std.sys.spawn_io(r.command(binary, args.clone()), std.sys.SpawnOptions.piped())?
+            let second = {
+                errdefer first.abort()
+                await_trace(mut first, "waiting for worktree registration")?
+                args[2] = "feature-auth"
+                let child = std.sys.spawn_io(r.command(binary, move args), std.sys.SpawnOptions.piped())?
+                errdefer child.abort()
+                await_trace(mut child, "waiting for worktree registration")?
+                assert !std.sys.Fs.exists(dest)?
+                std.sys.Fs.lock(lock, .Unlock)?
+                move child
+            }
+            let a = { errdefer second.abort(); first.close()? }
+            let b = second.close()?
+            assert !a.timed_out && !b.timed_out
+            let (winner, loser, failed) = if a.status is .Code { code: 0 } {
+                ("feature/auth", "feature-auth", b)
+            } else {
+                assert b.status is .Code { code: 0 }
+                ("feature-auth", "feature/auth", a)
+            }
+            assert r.git(["branch", "--list", loser.clone()])?.is_empty()
+            assert matching(common, "sap-stage-")?.is_empty()
+            assert failed.status is .Code { code: 1 } && failed.stderr.contains("already exists")
+            let wt = r.at(dest)
+            assert wt.git(["branch", "--show-current"])?.trim() == winner
+            assert wt.git(["status", "--porcelain"])?.is_empty() && wt.rev()? == r.rev()?
+            assert std.sys.Fs.read("$common/index")? == index
+            assert text("${r.dir}/cache/object")? == "built"
+            if mode == "include" { assert text("$dest/cache/object")? == "built" }
+            let _ = r.git(["sap", "new", "-b", loser, "../retry"])?
+        }
+    }
+}
+
 test "a failed worktree add is never retried and only an unregistered stage is discarded" {
     provide { std.sys.Host, std.os.Libc } {
         let body = r#"if [ "$1" = worktree ] && [ "$2" = add ]; then
