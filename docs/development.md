@@ -25,7 +25,7 @@ When you start from another revision (for example, `--from main`), Sap can borro
 2. **Prepare the directories.** Sap [splits large trees across workers](../src/checkout/plan.blood). A subtree with at least four eligible files can use one [`fclonefileat`](../src/checkout/darwin.blood) call. Sap checks exact names and types at every level before and after cloning. If an extra entry prevents a directory clone, Sap tries the subdirectories independently. It clones other files individually from open descriptors and never follows symlinks to find a source file.
 3. **Verify the bytes.** [Blood workers](../src/checkout/checkout.blood) take the next file as they finish. Each worker reads the private clone in chunks of up to 256 KiB and [computes its Git blob ID](../src/checkout/blob.blood) with Blood’s `std.crypto.Sha1` or `std.crypto.Sha256`, depending on the repository’s object format. It compares the digest with the index and checks that the file stayed unchanged. Git writes missing files, mismatches, symlinks, `.gitattributes` and paths that need special checkout conversions.
 4. **Update the index.** Once workers finish, Sap records timestamps and file identity for verified clones. Git records the same information for files it writes with `checkout-index -u`. If all entries are ready, Sap computes the index checksum itself. A timestamp outside Git’s range or a possible LF conversion triggers a full Git refresh. Git always compares the finished index with the commit.
-5. **Register the worktree.** Git runs `worktree add --no-checkout`. Sap [checks the registration and `HEAD`](../src/cli/worktree.blood), takes the index lock and moves top-level entries and the index into place. Exclusive renames prevent Sap from overwriting files another process created.
+5. **Register the worktree.** Git runs `worktree add --no-checkout`. Sap [checks the registration and `HEAD`](../src/cli/worktree.blood), takes the index lock and moves top-level entries into place. It rechecks lock ownership before moving the index last. Exclusive renames prevent Sap from overwriting files another process created.
 
 LF normalization requires a carriage return. Workers look for one while hashing. For `text=auto`, a NUL in the first chunk containing a carriage return identifies binary data and avoids a second read. Otherwise Git checks the conversion. Explicit `text` keeps the check even with a NUL; `-text` and `binary` disable normalization even with an inherited `eol=lf`.
 
@@ -97,7 +97,9 @@ These are individual observations. Checkout times include the first `git status 
 
 Sap checks for named hook support with `git hook list` (tested with Git 2.98.0). It registers [one named `reference-transaction` hook](../src/prewarm/warm.blood) as `hook.sap-prewarm` in local Git configuration. It leaves files in `.git/hooks` alone and refuses a name collision. The hook records the executable’s absolute path. Git invokes a short shell check on reference updates, including unrelated ones. Only a **committed** update to the selected `refs/heads/…` launches Sap. A fetch that only advances `origin/main` leaves the spare alone. The hook exits successfully even if the executable is missing or fails.
 
-After an update or a successful matching checkout, a [short-lived worker](../src/prewarm/pool.blood) checks the latest local branch tip and prepares any missing replacement. It uses up to two Blood threads and exits when it finishes. If `main` changes again before you use the spare, the work spent preparing it goes to waste. Refills take a repository lock and recheck the branch before publishing. `new` never waits for the lock.
+After an update or a successful matching checkout, a [short-lived worker](../src/prewarm/pool.blood) checks the latest local branch tip and prepares any missing replacement. It uses up to two Blood threads and exits when it finishes. Refills take a repository lock and recheck the branch before publishing. `new` never waits for the lock.
+
+Git can advance the branch between that check and publication. A reader checks the requested commit again inside its private stage. The next refill replaces stale slots. A failed Git lookup leaves the spares alone unless Git confirms the branch is gone.
 
 When a spare supplies a detached worktree or a new, unrelated branch, Sap already schedules the refill itself. If Git lists only Sap’s original, unmodified reference hook, Sap skips that hook for the registration command alone. If another named or traditional reference hook is present, or either check fails, Git runs with its usual configuration. This preserves the settings seen by Git commands inside user hooks.
 
@@ -152,7 +154,7 @@ Directory order   A1  A2  A3  A4  A5  A6  A7  A8
 Interleaved       A1  B1  C1  D1  E1  F1  G1  H1
 ```
 
-This spreads filesystem work across directories when the layout allows. All workers share one cursor. A worker can claim its next file while another is still verifying a large file.
+This spreads filesystem work across directories when the layout allows. All workers share one cursor. A worker can claim its next file while another is still verifying a large file. A fatal worker error closes the queue. Workers finish outstanding jobs before Sap discards the stage. A regular blob mismatch still leaves the file for Git to write.
 
 ## Test
 
@@ -176,10 +178,29 @@ blood build --release -o git-sap
 ```
 
 - [Blood tests](../src/sap_tests.blood) exercise index parsing, path checks, blob verification and the exclusive rename syscall. Generated properties in [CLI arguments](../src/argument_tests.blood), [indexes](../src/index_tests.blood), [checkout policy](../src/policy_tests.blood) and [scheduling](../src/scheduling_tests.blood) also run as `fuzz`-tagged VM targets. Test-only budgets pin zero allocations for path checks, request parsing, link containment, slot names, job scheduling, record reads and attribute-path reuse. [Layer tests](../src/layers_tests.blood) use `MemFs`, `Env.Test` and `Stdio.Capture` for staging, pool records, locks, tracing and destination checks.
-- The [finite model](../src/lifecycle_tests.blood) explores a racing writer, cleanup and failed installation for one destination entry. Replacing exclusive rename with ordinary rename must produce a counterexample. The [prewarming model](../src/pool_tests.blood) races two readers across spare replacement and checks four separate faults: a nonexclusive claim, stale publication, accepting the wrong commit and accepting a damaged tree. Each mutation must trip its named invariant.
-- Run `--guard` and `--asan` as separate native test invocations. The manual workflow runs the tape fuzzers and [virtual-time simulations](../src/claim_tests.blood) separately on the VM. Native deterministic forks run inline, so only the VM can exercise the competing schedules.
+- Run `--guard` and `--asan` as separate native test invocations. The manual workflow runs the tape fuzzers and virtual-time simulations separately on the VM. Native deterministic forks run inline.
 - [Integration tests](../tools/tests) exercise `./git-sap` in disposable repositories. Rebuild the executable first. Disable cached test results because the binary and Git can change independently of the tests.
 - [Benchmark tests](../tools/bench) check the fixtures, workload selection, medians and traces. The benchmarks run separately with `blood run --release` in `tools/`.
+
+### Deterministic simulation
+
+The `simulation` tests run Sap’s coordination code on Blood VM fibers. The tape picks inputs and delays. `SimClock` advances when tasks park, including between inspecting a path and moving it. In memory, the destination check and rename run without yielding. The Git/APFS suite covers actual `renamex_np` flags, ownership, permissions, Git hooks, processes and signals.
+
+- [Claims](../src/claim_tests.blood): four readers race for one to four slots. For a stable pool, `verify.linearizable` checks that the observed results admit a serial order respecting call times. Separate tests race a reader with cooling or replacement. `verify.simulate` also checks 64 histories of 24 operations against an independent inventory, resetting `SimDisk` for every trial.
+- [Refill](../src/refill_tests.blood): controlled Git responses and a simulated checkout builder exercise pruning, cancellation, rechecks, publication and retry. Disk faults cover space exhaustion, short writes and I/O errors during pool creation.
+- [Installation](../src/install_tests.blood): fail after every prefix of moves, lose or replace the lock, or introduce a competing file. Check the actual contents of the private stage, destination and index after each outcome.
+- [Workers](../src/worker_tests.blood): `verify.conform` checks the atomic cursor against a seven-file reference order. Three workers with different completion times check unique claims, full coverage on success and the end of new claims on failure.
+
+The [installation model](../src/lifecycle_tests.blood) and [one-slot pool model](../src/pool_tests.blood) explore bounded state spaces. Unsafe variants must produce counterexamples for overwrite, double claims, skipping a failed tip check, wrong commits and damaged trees. Progress assumes weak fairness: each continuously runnable participant eventually gets a turn. Removing that assumption must expose starvation. These checks cover pending operations; they cannot guarantee a successful refill during continuous branch changes or persistent disk errors.
+
+To reproduce a seeded schedule, use the failed test’s name and seed, for example:
+
+```sh
+blood test --engine vm --seed 731 -k 'four readers'
+blood test --engine vm --tag simulation --seeds 1024
+```
+
+For the separate `slot_history` campaign, rerun `blood test -k 'replayable pool'` with the same campaign seed and trial count. `verify.simulate` shrinks a failing trial to a `bt1_` token for `verify.replay_simulate`. Keep the smallest reproducer as a regression test.
 
 ### Try different command sequences with Tear
 
