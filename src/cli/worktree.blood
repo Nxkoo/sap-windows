@@ -276,15 +276,16 @@ priv fn create(req: Request, args: Vec<str>, dirs: Vec<str>, watcher: std.sys.Si
         // Another add may have won the path after preflight. Its .git
         // belongs to the winner, so our whole stage is still disposable.
         check_destination(req.path, true, !(req.contents is .Clean))?
-        if snapshot is .Some(state) {
+        let current = if snapshot is .Some(state) {
             if std.sys.Fs.resolve(req.path.to_owned())? != dest {
                 fail Problem { why: "destination moved during fork" }
             }
             recheck_fork(repo, state, req.contents)?
+        } else {
+            if req.start is .InferBranch { check_inferred_branch(dest)? }
+            inspect(".", req.start)?
         }
-        // Pass the original argument to Git for branch and upstream handling.
-        if req.start is .InferBranch { check_inferred_branch(dest)? }
-        if inspect(".", req.start)?.commit != repo.commit {
+        if current.commit != repo.commit {
             let rev: view str = if req.start is .Revision(name) { name } else { "HEAD" }
             fail Problem { why: "$rev moved during preparation" }
         }

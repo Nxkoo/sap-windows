@@ -120,17 +120,16 @@ priv fn build_fork_index(repo: Repo, stage: Stage, info: [u8])
     let _ = conversions(attributes(stage, entries)?)?
 }
 
-// Open the parent without following any component. Only ENOENT is a
-// deletion. A symlink, permission error or directory replacing a file
-// must never turn into a silent deletion or a read outside the checkout.
-priv fn fork_stat(root: str, path: str) -> Option<std.sys.Stat> needs { std.os.Libc } fails { Problem } {
-    let base = std.path.parent_view(path) ?? ""
-    let name = std.path.file_name_view(path) ?? fail Problem { why: "invalid path: $path" }
-    let raw = try {
-        let dir = open_dir("$root/$base")?
-        defer dir.close_quiet()
-        dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)?
-    } catch {
+priv fn fork_root(repo: Repo) -> std.os.DirFd needs { std.os.Libc } fails { Problem } {
+    open_dir(repo.root) catch {
+        std.os.Errno { .. } => fail Problem { why: "cannot open worktree root" },
+    }
+}
+
+// Darwin's NOFOLLOW_ANY rejects symlink ancestors while returning the
+// final link's own metadata. Only ENOENT is a deletion.
+priv fn fork_stat(root: std.os.DirFd, path: str) -> Option<std.sys.Stat> needs { std.os.Libc } fails { Problem } {
+    let raw = root.fstatat(path, AT_SYMLINK_NOFOLLOW_ANY) catch {
         std.os.Errno { code } if code == std.os.ENOENT => return .None,
         std.os.Errno { code } => fail Problem { why: "cannot inspect $path (errno $code)" },
     }
@@ -157,9 +156,7 @@ priv fn fork_parents(repo: Repo, stage: Stage, files: Vec<ForkFile>)
     // Exclusive mkdir also rejects aliases on case-insensitive volumes.
     let seen: Set<str> = Set.new()
     let names: Set<str> = Set.new()
-    let root = open_dir(repo.root) catch {
-        std.os.Errno { .. } => fail Problem { why: "cannot open worktree root" },
-    }
+    let root = fork_root(repo)?
     defer root.close_quiet()
     fork_names(root, "", mut names)?
     let common = std.sys.Fs.stat(repo.common)?.file_id()
@@ -197,11 +194,11 @@ priv fn clone_fork_file(repo: Repo, stage: Stage, file: ForkFile)
     needs { std.os.Libc, Darwin, std.sys.FsSys } fails { Problem, std.os.Errno } {
     let .Some(st) = file.before else { return }
     let path: view str = file.path
-    let base = std.path.parent_view(path) ?? ""
-    let name = std.path.file_name_view(path) ?? fail Problem { why: "invalid path: $path" }
-    let src = open_dir("${repo.root}/$base")?
-    defer src.close_quiet()
     if st.kind is .Symlink {
+        let base = std.path.parent_view(path) ?? ""
+        let name = std.path.file_name_view(path) ?? fail Problem { why: "invalid path: $path" }
+        let src = open_dir("${repo.root}/$base")?
+        defer src.close_quiet()
         let bytes: [u8; 1024] = [0; 1024]
         let n = std.os.readlinkat(src, name, mut bytes)?
         let target = std.bytes.to_str(bytes[..n]) ?? fail Problem { why: "non-UTF-8 symlink: $path" }
@@ -219,8 +216,9 @@ priv fn clone_fork_file(repo: Repo, stage: Stage, file: ForkFile)
         std.os.symlinkat(target, dst, name)?
         return
     }
-    let fd = included_file(src, base, name, st)?
+    let fd = std.os.open("${repo.root}/$path", O_NOFOLLOW_ANY | std.os.O_NONBLOCK, 0)?
     defer std.os.close_quiet(move fd)
+    if !matches_file(fd, st)? { fail Problem { why: "changed file or extended attributes: $path" } }
     let dest = "${stage.tree}/$path"
     clone_fd(fd.borrow().raw_fd(), dest)?
     let copy = std.sys.stat_meta(snapshot(dest)?)
@@ -247,22 +245,8 @@ priv fn check_fork_links(stage: Stage, files: Vec<ForkFile>)
     }
 }
 
-priv fn prepare_fork(repo: Repo, stage: Stage, contents: Contents, watcher: std.sys.SignalWatcher, mut timings: Timer)
-    -> (ForkState, Counts) needs { Checkout } fails { Problem, std.sys.IoError, Cancelled } {
-    let index = fork_index(repo)?
-    let listing = fork_listing(repo, contents)?
-    let (files, info) = fork_entries(listing, repo.commit.len())?
-    let count = 0u64
-    for i in 0..files.len() {
-        if i % 256 == 0 { check_signal(watcher)? }
-        let st = fork_stat(repo.root, files[i].path)?
-        if st.is_none() && files[i].untracked { fail Problem { why: "untracked file disappeared: ${files[i].path}" } }
-        if st is .Some(meta) && meta.kind is .File { count += 1 }
-        files[i].before = st
-    }
-    std.sys.Fs.create_dir(stage.tree)?
-    build_fork_index(repo, stage, info)?
-    mark(mut timings, "fork-index")
+priv fn clone_fork_files(repo: Repo, stage: Stage, files: Vec<ForkFile>, watcher: std.sys.SignalWatcher)
+    needs { Checkout } fails { Problem, std.sys.IoError, Cancelled } {
     fork_parents(repo, stage, files)?
     check_signal(watcher)?
     let copies: Vec<Result<(), Problem>> = std.tasks.par_map_dynamic(files.view_of(), 1) { file =>
@@ -272,21 +256,65 @@ priv fn prepare_fork(repo: Repo, stage: Stage, contents: Contents, watcher: std.
         }
     }
     for copy in move copies { copy? }
+}
+
+priv fn prepare_fork(repo: Repo, stage: Stage, contents: Contents, watcher: std.sys.SignalWatcher, mut timings: Timer)
+    -> (ForkState, Counts) needs { Checkout } fails { Problem, std.sys.IoError, Cancelled } {
+    let index = fork_index(repo)?
+    let listing = fork_listing(repo, contents)?
+    let (files, info) = fork_entries(listing, repo.commit.len())?
+    let root = fork_root(repo)?
+    defer root.close_quiet()
+    let count = 0u64
+    for i in 0..files.len() {
+        if i % 256 == 0 { check_signal(watcher)? }
+        let st = fork_stat(root, files[i].path)?
+        if st.is_none() && files[i].untracked { fail Problem { why: "untracked file disappeared: ${files[i].path}" } }
+        if st is .Some(meta) && meta.kind is .File { count += 1 }
+        files[i].before = st
+    }
+    std.sys.Fs.create_dir(stage.tree)?
+    // Keep Git's worktree empty throughout index reconstruction. In particular
+    // update-index must never see a partially populated tree or its symlinks.
+    let empty = stage.clone()
+    empty.tree = "${stage.dir}/empty"
+    std.sys.Fs.create_dir(empty.tree)?
+    mark(mut timings, "fork-scan")
+    scope {
+        let build = fork {
+            build_fork_index(repo, empty, info) catch {
+                std.sys.IoError { path, kind } => fail Problem { why: "$path: ${kind.message()}" },
+                _ => ?,
+            }
+        }
+        {
+            errdefer std.tasks.Task.cancel(move build)
+            clone_fork_files(repo, stage, files, watcher)?
+        }
+        std.tasks.Task.join(move build)?
+    }
     check_signal(watcher)?
-    mark(mut timings, "fork-files")
+    mark(mut timings, "fork-index-and-files")
     (ForkState { index, listing: move listing, files: move files }, Counts { shared: count, total: count, bulk: 0 })
 }
 
 // Best-effort snapshot: another writer can still race the last check.
 // In particular, repeat discovery *after* waiting for the common lock.
 priv fn recheck_fork(repo: Repo, state: ForkState, contents: Contents)
-    needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { Problem, std.sys.IoError } {
+    -> Repo needs { std.sys.Fs, std.sys.Process, std.os.Libc, std.tasks.Tasks } fails { Problem, std.sys.IoError } {
+    let root = fork_root(repo)?
+    defer root.close_quiet()
     for file in state.files {
-        if fork_stat(repo.root, file.path)? != file.before {
+        if fork_stat(root, file.path)? != file.before {
             fail Problem { why: "source changed during fork: ${file.path}" }
         }
     }
-    if fork_listing(repo, contents)? != state.listing || fork_index(repo)? != state.index {
+    let (listing, current) = all {
+        fork_listing(repo, contents)?,
+        inspect(".")?,
+    }
+    if listing != state.listing || fork_index(repo)? != state.index {
         fail Problem { why: "source index or file list changed during fork" }
     }
+    current
 }
