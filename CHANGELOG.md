@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Add `git sap fork` to create an independent worktree at `HEAD` with staged and unstaged changes preserved separately. Use `--untracked` for non-ignored untracked files and `--include` for ignored directories.
+- Speed up `--include` by cloning eligible nested build directories in one APFS call and verifying each directory in the copy.
 
 ## 0.2.2
 
