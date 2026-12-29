@@ -222,7 +222,7 @@ With [`just`](https://github.com/casey/just) installed, `just check` runs the st
 
 - [Blood tests](../src/sap_tests.blood) exercise index parsing, path checks, blob verification and the exclusive rename syscall. Generated properties in [CLI arguments](../src/argument_tests.blood), [indexes](../src/index_tests.blood), [checkout policy](../src/policy_tests.blood) and [scheduling](../src/scheduling_tests.blood) also run as `fuzz`-tagged VM targets. Test-only budgets pin zero allocations for path checks, request parsing, link containment, slot names, job scheduling, record reads and attribute-path reuse. [Layer tests](../src/layers_tests.blood) use `MemFs`, `Env.Test` and `Stdio.Capture` for staging, pool records, locks, tracing and destination checks.
 - Run `--guard` and `--asan` as separate native test invocations. CI runs the tape fuzzers and virtual-time simulations separately on the VM. Native deterministic forks run inline.
-- [Integration tests](../tools/tests) exercise `./git-sap` in disposable repositories. Rebuild the executable first. Disable cached test results because the binary and Git can change independently of the tests.
+- [Integration tests](../tools/tests) exercise `./git-sap` in disposable repositories. The [fork tests](../tools/tests/fork_tests.blood) compare Sap’s v2 index byte for byte with Git’s for SHA-1 and SHA-256 repositories. They also change files while a fork waits for registration and check which folders APFS cloned. Rebuild the executable first. Disable cached test results because the binary and Git can change independently of the tests.
 - [Benchmark tests](../tools/bench) check the fixtures, workload selection, medians and traces. The benchmarks run separately with `blood run --release` in `tools/`.
 
 ### Deterministic simulation
@@ -251,7 +251,7 @@ The optional [Tear tests](../cli.tear.ts) create a disposable repository per tri
 
 - `sap-worktrees` makes `feature/auth` and `feature-auth` compete for one folder. It mixes `new`, `add`, edits, restores, removals and reopens.
 - `sap-branches` uses `--include` with three start points: the default `HEAD`, `--from origin/main` and an explicit path at `HEAD~1`. It moves the remote-tracking ref and edits ignored files in either worktree. Reopening must preserve the branch tip and upstream while `--include` copies the current source files. A missing directory must leave no branch, destination or private stage.
-- `sap-forks` mixes edits, staging, restores, removals and repeated forks into three paths, with and without `--untracked`. It compares every checkout's staged and working bytes after each step and checks that a successful or rejected fork leaves the source index byte-for-byte unchanged.
+- `sap-forks` mixes edits, staging, restores, removals and repeated forks into three paths. The edited folder has four tracked files and an untracked sibling, so `--untracked` makes the whole folder eligible for cloning. After each step the model compares the staged, working and untracked bytes in every checkout. It checks that a successful or rejected fork leaves the source index byte-for-byte unchanged.
 
 All three models check the registered worktrees, file contents and absence of leftover private stages after every step.
 
