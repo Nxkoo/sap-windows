@@ -23,7 +23,7 @@ For `just install`, the default prefix is `~/.local`. In Zsh, add `fpath=("$HOME
 
 ### Scripting and diagnostics
 
-`git sap new --print-path` and `git sap add --print-path` accept the checkout forms in `git sap -h`. The flag reserves stdout for a single absolute path and newline. Check for exit status zero before using the path. Git and hook output on stdout is suppressed, and diagnostics on stderr remain visible. Sap rejects paths with line breaks and options for which it cannot determine the destination.
+`git sap new`, `git sap add` and `git sap fork` accept `--print-path` with the checkout forms in `git sap -h`. The flag reserves stdout for a single absolute path and newline. Check for exit status zero before using the path. Git and hook output on stdout is suppressed, and diagnostics on stderr remain visible. Sap rejects paths with line breaks and options for which it cannot determine the destination.
 
 `git sap doctor` reports the Git and Sap versions, the worktree's filesystem and whether its Git directory shares the volume. It checks named hook support and counts spares marked ready for the watched branch tip. A checkout validates the spare again. Doctor doesn't write a test file or run a checkout. An unsupported Git configuration or missing repository returns a nonzero status. Optional prewarming can be unavailable while regular checkouts still work.
 
@@ -40,6 +40,25 @@ When you start from another revision (for example, `--from main`), Sap can borro
 5. **Register the worktree.** Git runs `worktree add --no-checkout`. Sap [checks the registration and `HEAD`](../src/cli/worktree.blood), takes the index lock and moves top-level entries into place. It rechecks lock ownership before moving the index last. Exclusive renames prevent Sap from overwriting files another process created.
 
 LF normalization requires a carriage return. Workers look for one while hashing. For `text=auto`, a NUL in the first chunk containing a carriage return identifies binary data and avoids a second read. Otherwise Git checks the conversion. Explicit `text` keeps the check even with a NUL; `-text` and `binary` disable normalization even with an inherited `eol=lf`.
+
+### Forking unfinished work
+
+```sh
+git sap fork -b try/search                       # new sibling at HEAD
+git sap fork -b try/index ../index --include target
+git sap fork --detach ../scratch --untracked
+```
+
+Each invocation copies the worktree you ran it from. Run it again from the same source to give another agent an independent starting point. `-b` creates a fresh branch and uses the same folder naming as `new`. `--detach` (or `-d`) requires a path. Choose a new folder outside the source and Git directories on the same APFS volume. `--from`, other start points, existing branches and prewarmed spares don't apply.
+
+1. **Staged changes.** [Fork preparation](../src/checkout/fork.blood) asks Git for the paths, modes and object IDs in the current index. Git builds a separate index with `update-index --index-info`. Sap checks the entries, verifies the blobs are available locally and compares both cached diffs with intent-to-add entries hidden. The new index starts without the source's stat cache. Sap never stages working bytes, runs a stash or creates a commit.
+2. **Working files.** Sap clones the current bytes of each regular file directly from an open descriptor. This preserves further edits to staged files, including binary files and executable-bit changes. It recreates direct relative symlinks and leaves deleted files absent. An empty directory has no Git entry and is omitted. Directories use the source permissions subject to your umask.
+3. **Optional files.** `--untracked` adds the files from `git ls-files --others --exclude-standard` and leaves them untracked. This includes a file kept on disk after `git rm --cached`. Check that list for secrets. Ignored builds require [explicit directory selection](#including-ignored-directories). Git may remove ignored files when deleting the worktree.
+4. **Registration.** After waiting for other adds, Sap checks the selected paths, file metadata, source index, destination and `HEAD` again. It passes the verified commit ID to Git and uses the same exclusive installation as `new`. Git history and refs are shared. Each checkout has its own files and index. In-progress Git operations such as a merge or rebase stay in the source.
+
+**Pause edits, builds and staging until all forks finish.** The checks can catch concurrent changes, but a writer can race the last check. Multiple invocations take separate snapshots. Wait for a successful exit before starting work in a copy.
+
+Fork requires a committed `HEAD`, a readable index, Git with `--no-lazy-fetch` support and a configuration Sap can handle locally. It stops on conflicts, intent-to-add, skip-worktree or assume-unchanged entries, submodules, sparse checkouts, unsupported hooks or filters, unsafe paths, indirect or escaping links, non-UTF-8 paths, special files and unsupported metadata. A direct relative link may dangle if its target was deleted or left out. A file replaced by a directory, or a filename whose spelling differs from the index on a case-insensitive volume, can also stop the copy. Sap never substitutes a clean checkout. See [recovery](#if-creation-stops) if registration already started.
 
 ### Simultaneous checkouts
 
@@ -141,7 +160,7 @@ Homebrew hooks use the stable `opt/git-sap/bin/git-sap` path after verifying tha
 
 Sap targets trusted local repositories on Apple Silicon Macs. It uses copy-on-write clones, so the two checkouts have distinct files. No background service or persistent cache is required.
 
-- **Git compatibility.** Sap [delegates unsupported checkouts to Git](#when-sap-uses-git). When Sap handles the checkout itself, it omits the initial reset reflog entry and `ORIG_HEAD`.
+- **Git compatibility.** Sap [delegates unsupported clean checkouts to Git](#when-sap-uses-git) unless you requested `--include`. `fork` always stops on unsupported configurations. When Sap handles the checkout itself, it omits the initial reset reflog entry and `ORIG_HEAD`.
 - **Directory cloning.** Apple’s `clonefile(2)` manual discourages directory cloning. Sap limits it to checked trees of directories and regular files and abandons the stage if the copy fails validation. Set `SAP_NO_BULK=1` to disable directory cloning and bypass the pool.
 - **Blob verification.** In SHA-1 repositories, Sap computes standard Git blob IDs without Git’s optional SHA1DC collision detection. Set `SAP_NO_CLONE=1` to let Git handle the entire checkout.
 
@@ -149,7 +168,7 @@ Sap targets trusted local repositories on Apple Silicon Macs. It uses copy-on-wr
 
 Git can create a branch before it rejects an occupied destination. For `new -b <branch> [<path> [<start-point>]]` and `new <path>`, Sap checks the path before preparation and again under the registration lock. If two Sap commands choose the same folder, the second discards its private stage and leaves its branch name available. An inferred path must be new. An explicit path can also be an empty directory. Sap rejects symlinks in either case. Other programs can still create the path. If that happens, check `git sap list` and `git branch --list` before retrying.
 
-Wait for `git sap new` to finish before starting an agent. Installation takes several renames. A crash or `SIGKILL` can leave a partial worktree or a `sap-stage-*` directory inside the source Git directory.
+Wait for `git sap new` or `git sap fork` to finish before starting an agent. Installation takes several renames. A crash or `SIGKILL` can leave a partial worktree or a `sap-stage-*` directory inside the source Git directory.
 
 Before registration, Sap can discard its staging directory and let Git take over. After registration, Sap never retries the add or deletes a partial checkout. If installation fails, run `git worktree list` and inspect the destination and staging paths Sap prints before retrying.
 
@@ -231,8 +250,9 @@ The optional [Tear tests](../cli.tear.ts) create a disposable repository per tri
 
 - `sap-worktrees` makes `feature/auth` and `feature-auth` compete for one folder. It mixes `new`, `add`, edits, restores, removals and reopens.
 - `sap-branches` uses `--include` with three start points: the default `HEAD`, `--from origin/main` and an explicit path at `HEAD~1`. It moves the remote-tracking ref and edits ignored files in either worktree. Reopening must preserve the branch tip and upstream while `--include` copies the current source files. A missing directory must leave no branch, destination or private stage.
+- `sap-forks` mixes edits, staging, restores, removals and repeated forks into three paths, with and without `--untracked`. It compares every checkout's staged and working bytes after each step and checks that a successful or rejected fork leaves the source index byte-for-byte unchanged.
 
-Both models check the branches, registered worktrees, file contents, original index and absence of leftover private stages after every step.
+All three models check the registered worktrees, file contents and absence of leftover private stages after every step.
 
 From `sap/` with Node.js, npm and Bun installed:
 
@@ -244,4 +264,4 @@ cp cli.tear.ts "$suite/"
 PATH="$PWD:$PATH" "$suite/node_modules/.bin/tear" test "$suite/cli.tear.ts" --seed 731 --runs 64
 ```
 
-For longer histories, add `--max-steps 32`. That gives each model up to 2,048 steps across 64 trials. To run one model, add `--test sap-worktrees` or `--test sap-branches`. To replay a failure, replace `--seed 731 --runs 64` with `--test <id> --replay <token> --twice`. The [Tear CLI](https://github.com/anomalyco/tear) prints the ID and token with the failing steps. The integration suite runs without Tear.
+For longer histories, add `--max-steps 32`. That gives each model up to 2,048 steps across 64 trials. To run one model, add `--test sap-worktrees`, `--test sap-branches` or `--test sap-forks`. To replay a failure, replace `--seed 731 --runs 64` with `--test <id> --replay <token> --twice`. The [Tear CLI](https://github.com/anomalyco/tear) prints the ID and token with the failing steps. The integration suite runs without Tear.

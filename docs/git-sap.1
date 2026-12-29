@@ -1,4 +1,4 @@
-.Dd December 28, 2026
+.Dd December 29, 2026
 .Dt GIT-SAP 1
 .Os
 .Sh NAME
@@ -21,6 +21,18 @@
 .Op Ar start-point
 .Op Fl Fl include Ar dir
 .Op Fl Fl print-path
+.Nm git sap fork
+.Fl b Ar branch
+.Op Ar path
+.Op Fl Fl untracked
+.Op Fl Fl include Ar dir
+.Op Fl Fl print-path
+.Nm git sap fork
+.Fl Fl detach
+.Ar path
+.Op Fl Fl untracked
+.Op Fl Fl include Ar dir
+.Op Fl Fl print-path
 .Nm git sap list
 .Op Fl Fl porcelain
 .Op Fl z
@@ -39,7 +51,11 @@
 creates ordinary Git worktrees.
 For a new folder on the same APFS volume, Sap can clone matching files
 so the two checkouts share disk blocks until either copy changes.
-The new checkout starts at a commit, leaving local edits behind.
+Use
+.Cm new
+for a clean checkout or
+.Cm fork
+to carry local edits into a separate worktree.
 Use Sap with trusted local repositories.
 .Sh COMMANDS
 .Bl -tag -width "doctor"
@@ -59,6 +75,19 @@ Use
 to work without a branch.
 Sap delegates unsupported checkouts to Git unless you requested
 .Fl Fl include .
+.It Cm fork
+Create one worktree at the current HEAD.
+Copy staged and unstaged changes separately, including partially staged files.
+Use
+.Fl b
+for a new branch or
+.Fl Fl detach
+with an explicit path.
+Choose a new folder outside the source worktree on the same APFS volume.
+Pause edits and builds first: the copy is not atomic.
+Sap skips prewarmed checkouts and stops if it cannot preserve the changes.
+Resolve conflicts and clear intent-to-add, skip-worktree and assume-unchanged
+entries before forking.
 .It Cm list , remove
 Pass arguments to
 .Xr git-worktree 1 .
@@ -83,6 +112,12 @@ configuration requires a Git checkout.
 .El
 .Sh CHECKOUT OPTIONS
 .Bl -tag -width "--print-path"
+.It Fl Fl untracked
+With
+.Cm fork ,
+also copy untracked files that Git does not ignore.
+They remain untracked.
+Review them for secrets first.
 .It Fl Fl include Ar dir
 Clone an ignored directory from the invoking worktree as it exists now.
 Repeat for more directories.
@@ -111,6 +146,8 @@ Disable directory cloning and prewarming.
 .It Ev SAP_NO_CLONE
 Use Git for the entire checkout.
 Incompatible with
+.Cm fork
+and
 .Fl Fl include .
 .El
 .Sh EXAMPLES
@@ -118,6 +155,8 @@ Incompatible with
 git sap new -b feature/auth
 git sap new -b fix/ui --from origin/main
 git sap new -b fix --include target
+git sap fork -b try/search --include target
+git sap fork --detach ../experiment --untracked
 dir=$(git sap new --detach ../try --print-path) && cd "$dir"
 git sap warm main --slots 2
 git sap doctor

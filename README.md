@@ -33,6 +33,20 @@ To enter a new worktree from a script or shell, capture its absolute path:
 dir=$(git sap new -b fix/ui --print-path) && cd "$dir"
 ```
 
+## Fork unfinished work
+
+**Available in [source builds](#build-on-macos) after 0.2.2.** To try three approaches to the same unfinished fix, pause edits and run these from your original worktree:
+
+```sh
+git sap fork -b try/one
+git sap fork -b try/two
+git sap fork -b try/three
+```
+
+Each command creates one worktree at your current `HEAD`. If you staged part of a file and kept editing, each copy starts with the same `git diff --cached` and `git diff`. You can edit, stage or commit independently. Your original files and index stay in place.
+
+Use `--untracked` to bring along non-ignored untracked files, or `--include target` for an ignored build. Check for secrets first. Choose a new folder outside the original worktree on the same APFS volume. [Fork safety and limitations](docs/development.md#forking-unfinished-work)
+
 ## Reuse your existing build
 
 Already built a Rust project? Finish the build, then clone its ignored `target/` directory into a new worktree:
@@ -51,7 +65,7 @@ Git worktrees already share history. Sap uses APFS copy-on-write clones to share
 
 ![Git writes two sets of blocks for the same file. With Sap, main and feature/auth have separate files backed by one set of APFS blocks.](docs/worktrees.svg)
 
-Sap checks each clone against the requested commit [in parallel](docs/benchmark.md#spreading-file-work-across-directories). Git supplies any files that differ or are missing from your current worktree.
+For `new`, Sap checks each clone against the requested commit [in parallel](docs/benchmark.md#spreading-file-work-across-directories). Git supplies any files that differ or are missing from your current worktree.
 
 Here’s what a second worktree cost on [Pulumi’s docs](docs/benchmark.md#pulumi-docs) (14,811 files):
 
@@ -90,6 +104,8 @@ sh scripts/install.sh "$HOME/.local"
 | Task | Command |
 | --- | --- |
 | Start a branch in a sibling folder | `git sap new -b feature/auth` |
+| Keep staged and unstaged changes on a new branch | `git sap fork -b try/auth` |
+| Copy unfinished work and untracked files without a branch | `git sap fork --detach ../experiment --untracked` |
 | Start from `main` while on another branch | `git sap new -b fix/ui --from main` |
 | Start from `origin/main` in `../ui` | `git sap new -b feature/ui ../ui origin/main` |
 | [Clone an ignored directory](docs/development.md#including-ignored-directories) | `git sap new -b fix/ui --include node_modules` |
@@ -103,7 +119,7 @@ sh scripts/install.sh "$HOME/.local"
 
 `git sap add` is an alias for `new`. Each checkout is an ordinary Git worktree. Git handles `list` and `remove`, including its usual checks for uncommitted changes.
 
-**For file sharing**, let Sap create a new folder on the same APFS volume. You can start from `HEAD` (the default), a branch, a tag or a commit ID. Sap [leaves unsupported checkouts to Git](docs/development.md#when-sap-uses-git).
+**For file sharing**, let Sap create a new folder on the same APFS volume. `new` can start from `HEAD` (the default), a branch, a tag or a commit ID. Sap [leaves unsupported clean checkouts to Git](docs/development.md#when-sap-uses-git). `fork` always starts at `HEAD` and stops if it cannot carry your changes across.
 
 Set `SAP_TRACE=1` to see how many files Sap cloned or why it fell back to Git.
 

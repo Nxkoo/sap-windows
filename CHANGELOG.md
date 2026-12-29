@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Add `git sap fork` to create an independent worktree at `HEAD` with staged and unstaged changes preserved separately. Use `--untracked` for non-ignored untracked files and `--include` for ignored directories.
+
 ## 0.2.2
 
 - Add `git sap --version`, `git sap doctor` and `--print-path` for scripting worktree creation.
