@@ -9,6 +9,148 @@ priv shareable extern service Darwin {
         fails { std.os.Errno } = "listxattr";
     fn getattrlist(path: std.ffi.CStr, attrs: VolumeAttrs, mut data: [u8], options: u32)
         -> i32 fails { std.os.Errno } = "getattrlist";
+    fn getattrlistbulk(dirfd: i32, attrs: BulkAttrs, mut data: [u8], options: u64)
+        -> i32 fails { std.os.Errno } = "getattrlistbulk";
+}
+
+// Darwin sys/attr.h: read names and all stat-equivalent metadata for every
+// immediate child in batches without following symlinks.
+@repr(C) @derive(Copy)
+priv struct BulkAttrs {
+    bitmapcount: u16 = 5, reserved: u16 = 0,
+    // ATTR_CMN_RETURNED_ATTRS | FILEID | FLAGS | ACCESSMASK | CHGTIME | MODTIME | OBJTYPE | DEVID | NAME
+    common: u32 = 0x82060c0b,
+    volume: u32 = 0,
+    // ATTR_DIR_ENTRYCOUNT
+    directory: u32 = 0x00000002,
+    // ATTR_FILE_DATALENGTH | ATTR_FILE_LINKCOUNT
+    file: u32 = 0x00000201,
+    forkattr: u32 = 0,
+}
+
+@derive(Copy, Eq)
+priv struct EntryMeta {
+    kind: std.sys.FileKind,
+    dev: u32,
+    mode: u16,
+    flags: u32,
+    modified_nsec: i32,
+    changed_nsec: i32,
+    inode: u64,
+    nlink: u64,
+    len: u64,
+    modified_sec: i64,
+    changed_sec: i64,
+}
+
+priv struct BulkEntry {
+    name: str,
+    meta: EntryMeta,
+}
+
+priv const FSOPT_NOFOLLOW: u64 = 0x00000001
+
+priv fn entry_matches_stat(raw: std.sys.CStat, expected: EntryMeta) -> bool {
+    let st = std.sys.stat_meta(raw)
+    let m = std.sys.stat_mtime(raw)
+    let c = std.sys.stat_ctime(raw)
+    st.kind == expected.kind && st.dev == expected.dev.to_u64() && st.inode == expected.inode
+        && (st.mode & 0o7777) == (expected.mode & 0o7777) && st.nlink == expected.nlink && st.len == expected.len
+        && m.sec == expected.modified_sec && m.nsec == expected.modified_nsec.to_i64()
+        && c.sec == expected.changed_sec && c.nsec == expected.changed_nsec.to_i64()
+        && std.sys.stat_flags(raw) == expected.flags
+}
+
+priv fn bulk_entries(dir: std.os.DirFd, mut buf: std.bytes.Bytes) -> Vec<BulkEntry>
+    needs { Darwin } fails { Problem, std.os.Errno } {
+    let out: Vec<BulkEntry> = []
+    let attrs = BulkAttrs {}
+    loop {
+        let raw = buf.slice_mut(0, buf.len())
+        let count = Darwin.getattrlistbulk(dir.raw_fd(), attrs, mut raw, FSOPT_NOFOLLOW)?
+        if count == 0 { break }
+        let pos = 0u64
+        for _ in 0..count.to_u64() {
+            if pos + 24 > buf.len() { fail Problem { why: "truncated directory attributes" } }
+            let rec_len = std.bytes.load_u32_le(buf, pos).to_u64()
+            if rec_len < 24 || pos + rec_len > buf.len() {
+                fail Problem { why: "invalid directory attribute record" }
+            }
+            let end = pos + rec_len
+            let cmn = std.bytes.load_u32_le(buf, pos + 4)
+            let dir_bits = std.bytes.load_u32_le(buf, pos + 12)
+            let file_bits = std.bytes.load_u32_le(buf, pos + 16)
+            // Require all common metadata fields to be returned.
+            if (cmn & 0x02060c0b) != 0x02060c0b {
+                fail Problem { why: "incomplete directory entry metadata" }
+            }
+            let cur = pos + 24
+            if cur + 64 > end { fail Problem { why: "truncated directory entry" } }
+            let name_off = std.bytes.load_u32_le(buf, cur).to_u64()
+            let name_len = std.bytes.load_u32_le(buf, cur + 4).to_u64()
+            if name_len < 2 { fail Problem { why: "invalid entry name" } }
+            let name_start = cur + name_off
+            let name_end = name_start + name_len - 1
+            if name_end >= end || buf.byte(name_end) != 0 { fail Problem { why: "invalid entry name bounds" } }
+            let name = std.bytes.to_str(buf.view_of()[name_start..name_end]) catch {
+                std.Malformed { .. } => fail Problem { why: "non-UTF-8 entry name" },
+            }
+            cur += 8
+            let dev = std.bytes.load_u32_le(buf, cur)
+            cur += 4
+            let kind: std.sys.FileKind = match std.bytes.load_u32_le(buf, cur) {
+                1 => .File,
+                2 => .Dir,
+                5 => .Symlink,
+                _ => .Other,
+            }
+            cur += 4
+            let modified_sec = std.bytes.load_u64_le(buf, cur).to_i64()
+            let modified_nsec = std.bytes.load_u64_le(buf, cur + 8).to_i32()
+            cur += 16
+            let changed_sec = std.bytes.load_u64_le(buf, cur).to_i64()
+            let changed_nsec = std.bytes.load_u64_le(buf, cur + 8).to_i32()
+            cur += 16
+            let mode = (std.bytes.load_u32_le(buf, cur) & 0xffff).to_u16()
+            cur += 4
+            let flags = std.bytes.load_u32_le(buf, cur)
+            cur += 4
+            let inode = std.bytes.load_u64_le(buf, cur)
+            cur += 8
+            let nlink = 1u64
+            let len = 0u64
+            if (dir_bits & 0x00000002) != 0 {
+                if cur + 4 > end { fail Problem { why: "truncated directory count" } }
+                nlink = std.bytes.load_u32_le(buf, cur).to_u64() + 2
+                cur += 4
+            }
+            if (file_bits & 0x00000001) != 0 {
+                if cur + 4 > end { fail Problem { why: "truncated link count" } }
+                nlink = std.bytes.load_u32_le(buf, cur).to_u64()
+                cur += 4
+            }
+            if (file_bits & 0x00000200) != 0 {
+                if cur + 8 > end { fail Problem { why: "truncated file length" } }
+                len = std.bytes.load_u64_le(buf, cur)
+                cur += 8
+            }
+            if kind is .File && ((file_bits & 0x00000201) != 0x00000201) {
+                fail Problem { why: "incomplete file metadata: $name" }
+            }
+            if kind is .Dir && ((dir_bits & 0x00000002) != 0x00000002) {
+                fail Problem { why: "incomplete directory metadata: $name" }
+            }
+            if name_start < cur || name == "." || name == ".." || name.contains("/") || name.contains("\0") {
+                fail Problem { why: "invalid directory entry name" }
+            }
+            out.push(BulkEntry {
+                name: move name,
+                meta: EntryMeta { kind, dev, inode, mode, nlink, len, modified_sec, modified_nsec, changed_sec, changed_nsec, flags },
+            })
+            pos = end
+        }
+    }
+    move out
 }
 
 // Darwin sys/attr.h: ATTR_VOL_INFO | ATTR_VOL_FSTYPENAME. This read-only
