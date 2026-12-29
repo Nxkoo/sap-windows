@@ -35,7 +35,7 @@ dir=$(git sap new -b fix/ui --print-path) && cd "$dir"
 
 ## Fork unfinished work
 
-**Available in [source builds](#build-on-macos) after 0.2.2.** To try three approaches to the same unfinished fix, pause edits and run these from your original worktree:
+With Sap 0.3.0 or later, you can try three approaches to the same unfinished fix. Pause edits, staging and builds until all three commands finish. Run them from your original worktree:
 
 ```sh
 git sap fork -b try/one
