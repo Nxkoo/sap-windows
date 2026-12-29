@@ -180,6 +180,126 @@ test "fork refuses unsupported states before registration and never delegates a 
     }
 }
 
+test "fork rejects staging between the first Git listing and its return" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("sap-fork-listing-")?
+        defer tmp.close()?
+        let r = seed(tmp.path())?
+        put("${r.dir}/file", "staged\n")?
+        let _ = r.git(["add", "file"])?
+        put("${r.dir}/file", "later\n")?
+        // Change just the source index after Git has emitted the old listing.
+        let out = intercept(r, tmp.path(), r#"case " $* " in
+    *" ls-files --cached --stage "*)
+        if [ ! -e ../changed ]; then
+            "$REAL_GIT" "$@"
+            "$REAL_GIT" add file
+            touch ../changed
+            exit 0
+        fi ;;
+esac"#, ["fork", "-b", "trial", "../wt", "--print-path"])?
+        assert out.status is .Code { code: 1 } && out.stdout.is_empty()
+        assert r.git(["show", ":file"])? == "later\n"
+        assert r.git(["branch", "--list", "trial"])?.is_empty()
+        assert !std.sys.Fs.exists(tmp.join("wt")?)?
+        assert matching("${r.dir}/.git", "sap-stage-")?.is_empty()
+    }
+}
+
+test "fork verifies relative excludes in the new worktree even with identical gitignore files" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("sap-fork-excludes-")?
+        defer tmp.close()?
+        let r = seed(tmp.path())?
+        std.sys.Fs.create_dir("${r.dir}/build")?
+        put("${r.dir}/build/object", "local")?
+        put("${r.dir}/local-excludes", "build/\n")?
+        let _ = r.git(["config", "core.excludesFile", "local-excludes"])?
+        assert r.git(["check-ignore", "build"])? == "build\n"
+        assert refused_fork(r, ["--include", "build"])?.contains("new worktree")
+        let _ = r.git(["add", "local-excludes"])?
+        let _ = r.git(["sap", "fork", "-d", "../wt", "--include", "build"])?
+        assert r.at(tmp.join("wt")?).git(["check-ignore", "build"])? == "build\n"
+    }
+}
+
+test "fork verifies the registered root and worktree-private refs through Git before installing" {
+    provide { std.sys.Host, std.os.Libc } {
+        for action in ["root", "ref"] {
+            let tmp = std.r#test.TempDir.with_prefix("sap-fork-register-")?
+            defer tmp.close()?
+            let r = seed(tmp.path())?
+            r.env.insert("CHANGE", action.clone())
+            let out = intercept(r, tmp.path(), r#"if [ "$1" = worktree ] && [ "$2" = add ]; then
+    "$REAL_GIT" "$@"
+    if [ "$CHANGE" = root ]; then
+        mkdir ../other
+        "$REAL_GIT" config extensions.worktreeConfig true
+        "$REAL_GIT" -C ../wt config --worktree core.worktree "$PWD/../other"
+    else
+        # A refs/worktree/ name resolves inside the linked admin directory.
+        # A matching main-worktree ref must not satisfy the lookup.
+        mkdir -p .git/refs/worktree
+        "$REAL_GIT" rev-parse HEAD > .git/refs/worktree/alternate
+        echo 'ref: refs/worktree/alternate' > .git/worktrees/wt/HEAD
+    fi
+    exit 0
+fi"#, ["fork", "-b", "trial", "../wt", "--print-path"])?
+            assert out.status is .Code { code: 1 } && out.stdout.is_empty() && out.stderr.contains("Inspect")
+            assert std.sys.Fs.exists(tmp.join("wt/.git")?)?
+            assert !std.sys.Fs.exists(tmp.join("wt/file")?)? && !std.sys.Fs.exists(tmp.join("other/file")?)?
+            assert !std.sys.Fs.exists("${r.dir}/.git/worktrees/wt/index")?
+            let stages = matching("${r.dir}/.git", "sap-stage-")?
+            assert stages.len() == 1 && text("${stages[0]}/tree/file")? == "one\n"
+        }
+    }
+}
+
+test "fork batches exact subtrees across multiple metadata buffers and excludes private siblings" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("sap-fork-subtree-")?
+        defer tmp.close()?
+        let r = seed(tmp.path(), "sha256")?
+        let tree = "${r.dir}/tree"
+        std.sys.Fs.make_dir_all("$tree/inner")?
+        for i in 0..350 { put("$tree/inner/data-$i", "initial $i\n")? }
+        std.os.link("$tree/inner/data-0", "$tree/alias")?
+        let _ = r.git(["add", "tree"])?
+        let _ = r.git(["update-index", "--index-version=4"])?
+        {
+            let fd = std.sys.Fs.open("$tree/inner/data-0", .ReadWrite)?
+            defer std.sys.Fs.close(move fd)?
+            assert std.sys.Fs.write_at(fd, 0, "updated 0\n")? == 10
+        }
+        assert std.sys.Fs.stat("$tree/alias")?.nlink == 2
+        let index = std.sys.Fs.read("${r.dir}/.git/index")?
+        let log = r.trace(["sap", "fork", "-d", "../bulk"])?
+        assert log.contains("(351 in directory clones)")
+        let dst = r.at(tmp.join("bulk")?)
+        compare_fork(r, dst)?
+        assert std.sys.Fs.read("${r.dir}/.git/index")? == index
+        assert std.sys.Fs.stat("${dst.dir}/tree/alias")?.nlink == 1
+        {
+            let fd = std.sys.Fs.open("${dst.dir}/tree/alias", .ReadWrite)?
+            defer std.sys.Fs.close(move fd)?
+            assert std.sys.Fs.write_at(fd, 0, "edited")? == 6
+        }
+        assert text("$tree/alias")? == "updated 0\n" && text("${dst.dir}/tree/inner/data-0")? == "updated 0\n"
+        r.env.insert("SAP_NO_BULK", "1")
+        let single = r.trace(["sap", "fork", "-d", "../single"])?
+        assert single.contains("(0 in directory clones)")
+        compare_fork(r, r.at(tmp.join("single")?))?
+        r.env.insert("SAP_NO_BULK", "0")
+        put("$tree/inner/private", "do not copy")?
+        let mixed = r.trace(["sap", "fork", "-d", "../mixed"])?
+        assert mixed.contains("(0 in directory clones)") && !std.sys.Fs.exists(tmp.join("mixed/tree/inner/private")?)?
+        compare_fork(r, r.at(tmp.join("mixed")?))?
+        std.sys.Fs.remove("$tree/inner/private")?
+        tag(r, "$tree/inner/data-349")?
+        assert refused_fork(r)?.contains("extended attributes")
+    }
+}
+
 test "fork rechecks the index and selected files after waiting for registration" {
     provide { std.sys.Host, std.os.Libc } {
         let binary = std.sys.Fs.resolve("../git-sap")?
