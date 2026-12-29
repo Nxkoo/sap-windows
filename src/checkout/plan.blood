@@ -40,6 +40,43 @@ priv struct Directory {
     total: u64 = 0,
 }
 
+priv fn add_file(mut dirs: Vec<Directory>, mut by_path: Map<str, u64>, dir: view str, i: u64) {
+    if by_path.get_cloned_str(dir) is .Some(id) {
+        dirs[id].files.push(i)
+        return
+    }
+    let bytes: [u8] = dir
+    let parent = 0u64
+    let start = 0u64
+    loop {
+        let end = std.bytes.find_byte(bytes, start, bytes.len(), '/')
+        let prefix: view str = dir[0..end]
+        if by_path.get_cloned_str(prefix) is .Some(id) {
+            parent = id
+        } else {
+            let id = dirs.len()
+            dirs.push(Directory { path: prefix.to_owned(), parent })
+            dirs[parent].children.push(id)
+            by_path.insert(prefix.to_owned(), id)
+            parent = id
+        }
+        if end == bytes.len() { break }
+        start = end + 1
+    }
+    dirs[parent].files.push(i)
+}
+
+priv fn count_files(mut dirs: Vec<Directory>) {
+    let n = dirs.len()
+    while n > 0 {
+        n -= 1
+        let count = dirs[n].files.len() + dirs[n].total
+        dirs[n].total = count
+        let parent = dirs[n].parent
+        if n != 0 { dirs[parent].total += count }
+    }
+}
+
 priv fn directories(entries: Vec<Entry>, policy: Policy) -> Vec<Directory> {
     let dirs: Vec<Directory> = [Directory { path: "" }]
     let by_path: Map<str, u64> = Map.new()
@@ -50,38 +87,9 @@ priv fn directories(entries: Vec<Entry>, policy: Policy) -> Vec<Directory> {
         if entries[i].kind is .Symlink || std.text.eq_ignore_ascii_case(base, ".gitattributes")
             || policy.checkout.contains(path) { continue }
         let .Some(dir) = std.path.parent_view(path) else { continue }
-        if by_path.get_cloned_str(dir) is .Some(id) {
-            dirs[id].files.push(i)
-            continue
-        }
-        let bytes: [u8] = dir
-        let parent = 0u64
-        let start = 0u64
-        loop {
-            let end = std.bytes.find_byte(bytes, start, bytes.len(), '/')
-            let prefix: view str = dir[0..end]
-            if by_path.get_cloned_str(prefix) is .Some(id) {
-                parent = id
-            } else {
-                let id = dirs.len()
-                dirs.push(Directory { path: prefix.to_owned(), parent })
-                dirs[parent].children.push(id)
-                by_path.insert(prefix.to_owned(), id)
-                parent = id
-            }
-            if end == bytes.len() { break }
-            start = end + 1
-        }
-        dirs[parent].files.push(i)
+        add_file(mut dirs, mut by_path, dir, i)
     }
-    let n = dirs.len()
-    while n > 0 {
-        n -= 1
-        let count = dirs[n].files.len() + dirs[n].total
-        dirs[n].total = count
-        let parent = dirs[n].parent
-        if n != 0 { dirs[parent].total += count }
-    }
+    count_files(mut dirs)
     dirs
 }
 
