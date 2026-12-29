@@ -315,14 +315,45 @@ test "fork batches exact subtrees across multiple metadata buffers and excludes 
     }
 }
 
+test "fork with one worker clones an untracked sibling only on request and never an ignored build" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("sap-fork-selection-")?
+        defer tmp.close()?
+        let r = seed(tmp.path())?
+        r.env.insert("BLOOD_THREADS", "1")
+        let dir = "${r.dir}/dir"
+        for i in 0..3 { put("$dir/$i", "tracked $i")? }
+        let _ = r.git(["add", "dir"])?
+        put("$dir/extra", "local")?
+        let omitted = r.trace(["sap", "fork", "-d", "../omitted"])?
+        assert omitted.contains("(0 in directory clones)") && !std.sys.Fs.exists(tmp.join("omitted/dir/extra")?)?
+        let selected = r.trace(["sap", "fork", "--untracked", "-d", "../selected"])?
+        assert selected.contains("(5 in directory clones)")
+        std.sys.Fs.create_dir("$dir/cache")?
+        put("$dir/cache/secret", "private")?
+        let ignored = r.trace(["sap", "fork", "--untracked", "-d", "../ignored"])?
+        assert ignored.contains("(0 in directory clones)")
+        for copy in ["selected", "ignored"] {
+            let dst = r.at(tmp.join(copy)?)
+            compare_fork(r, dst)?
+            assert dst.git(["ls-files", "--others", "--exclude-standard"])? == "dir/extra\n"
+            assert text("${dst.dir}/dir/extra")? == "local"
+            assert !std.sys.Fs.exists("${dst.dir}/dir/cache")?
+        }
+    }
+}
+
 test "fork rechecks the index and selected files after waiting for registration" {
     provide { std.sys.Host, std.os.Libc } {
         let binary = std.sys.Fs.resolve("../git-sap")?
-        for action in ["index", "file", "new", "delete", "head", "interrupt"] {
+        for action in ["index", "file", "subtree", "new", "delete", "head", "interrupt"] {
             let tmp = std.r#test.TempDir.with_prefix("sap-fork-wait-")?
             defer tmp.close()?
             let r = seed(tmp.path())?
             put("${r.dir}/file", "edited")?
+            if action == "subtree" {
+                for i in 0..3 { put("${r.dir}/dir/$i", "local")? }
+            }
             let common = "${r.dir}/.git"
             let lock = std.sys.Fs.open(common, .Read)?
             defer std.sys.Fs.close_quiet(move lock)
@@ -335,6 +366,7 @@ test "fork rechecks the index and selected files after waiting for registration"
                 match action {
                     "index" => { let _ = r.git(["add", "file"])? },
                     "file" => put("${r.dir}/file", "second")?,
+                    "subtree" => put("${r.dir}/dir/2", "later")?,
                     "new" => put("${r.dir}/new", "extra")?,
                     "delete" => std.sys.Fs.remove("${r.dir}/keep")?,
                     "head" => r.commit()?,

@@ -2,7 +2,7 @@ import { assert, choice, expect, host, test, type Choice } from "@anomaly/tear/m
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { resolve } from "node:path"
 
-function repository(dir: string) {
+function repository(dir: string, notePath = "note") {
   const base = mkdtempSync(`${realpathSync(dir)}/trial-`)
   const cwd = `${base}/orchard`
   mkdirSync(cwd)
@@ -24,16 +24,16 @@ function repository(dir: string) {
     cwd, git, run,
     close() { rmSync(base, { recursive: true }) },
     commit(note: string) {
-      writeFileSync(`${cwd}/note`, note)
+      writeFileSync(`${cwd}/${notePath}`, note)
       git("add", ".")
       git("commit", "-qm", note)
     },
     dirtySource() {
-      writeFileSync(`${cwd}/note`, "staged")
-      git("add", "note")
-      writeFileSync(`${cwd}/note`, "unstaged")
+      writeFileSync(`${cwd}/${notePath}`, "staged")
+      git("add", notePath)
+      writeFileSync(`${cwd}/${notePath}`, "unstaged")
       const index = readFileSync(`${cwd}/.git/index`)
-      return () => readFileSync(`${cwd}/note`, "utf8") === "unstaged" &&
+      return () => readFileSync(`${cwd}/${notePath}`, "utf8") === "unstaged" &&
         readFileSync(`${cwd}/.git/index`).equals(index)
     },
   }
@@ -268,17 +268,22 @@ export const branching = test<BranchAction, BranchState, { repo: typeof history 
 
 // Each successful fork freezes two distinct layers. A later source edit
 // must leave every existing copy alone, including its untracked selection.
-type Layers = { staged: string, working: string, extra: boolean }
+type Layers = { staged: string, working: string, extra: string | null }
 type ForkAction =
   | { op: "fork", slot: number, extra: boolean }
-  | { op: "write" | "stage" | "restore" | "remove", slot: number }
+  | { op: "write" | "write-extra" | "stage" | "restore" | "remove", slot: number }
 type ForkState = { slots: (Layers | null)[], writes: number }
 
 function openForks(dir: string) {
-  const { cwd, git, run, commit, dirtySource, close } = repository(dir)
+  // Four tracked files allow a directory clone only when the untracked
+  // sibling is selected too. Exercise both paths with the same edits.
+  const note = "src/note"
+  const { cwd, git, run, commit, dirtySource, close } = repository(dir, note)
+  mkdirSync(`${cwd}/src`)
+  for (const name of ["a", "b", "c"]) writeFileSync(`${cwd}/src/${name}`, name)
   commit("base")
   dirtySource()
-  writeFileSync(`${cwd}/extra`, "private")
+  writeFileSync(`${cwd}/src/extra`, "private")
   const dirs = [cwd, ...[1, 2, 3].map(i => resolve(cwd, `../agent-${i}`))]
   let version = 0
   let unchanged = true
@@ -294,9 +299,10 @@ function openForks(dir: string) {
             result.stdout.toString() === (result.success ? `${target}\n` : "")
           return result.success
         }
-        case "write": writeFileSync(`${target}/note`, `edit-${++version}`); return true
-        case "stage": return run("-C", target, "add", "note").success
-        case "restore": return run("-C", target, "restore", "note").success
+        case "write": writeFileSync(`${target}/${note}`, `edit-${++version}`); return true
+        case "write-extra": writeFileSync(`${target}/src/extra`, `extra-${++version}`); return true
+        case "stage": return run("-C", target, "add", note).success
+        case "restore": return run("-C", target, "restore", note).success
         case "remove": return run("sap", "remove", "--force", target).success
       }
     },
@@ -304,9 +310,9 @@ function openForks(dir: string) {
       return {
         unchanged,
         slots: dirs.map(root => existsSync(root) ? {
-          working: readFileSync(`${root}/note`, "utf8"),
-          staged: git("-C", root, "show", ":note"),
-          extra: existsSync(`${root}/extra`),
+          working: readFileSync(`${root}/${note}`, "utf8"),
+          staged: git("-C", root, "show", `:${note}`),
+          extra: existsSync(`${root}/src/extra`) ? readFileSync(`${root}/src/extra`, "utf8") : null,
         } : null),
         registered: git("worktree", "list", "--porcelain", "-z").split("\0").filter(s => s.startsWith("worktree ")).length,
         stages: readdirSync(`${cwd}/.git`).filter(name => name.startsWith("sap-stage-")),
@@ -324,7 +330,7 @@ const forkRepo = host({
 
 export const forks = test<ForkAction, ForkState, { repo: typeof forkRepo }>({
   id: "sap-forks", maxSteps: 14, hosts: { repo: forkRepo },
-  state: () => ({ slots: [{ staged: "staged", working: "unstaged", extra: true }, null, null, null], writes: 0 }),
+  state: () => ({ slots: [{ staged: "staged", working: "unstaged", extra: "private" }, null, null, null], writes: 0 }),
   choices({ state: s }) {
     const options: Choice<ForkAction>[] = []
     s.slots.forEach((current, slot) => {
@@ -334,6 +340,7 @@ export const forks = test<ForkAction, ForkState, { repo: typeof forkRepo }>({
       }
       if (current) {
         options.push(choice({ op: "write", slot }, 3))
+        if (current.extra !== null) options.push(choice({ op: "write-extra", slot }, 2))
         if (current.working !== current.staged) {
           options.push(choice({ op: "stage", slot }, 2), choice({ op: "restore", slot }))
         }
@@ -346,12 +353,14 @@ export const forks = test<ForkAction, ForkState, { repo: typeof forkRepo }>({
     const slot = s.slots[a.slot]
     if (a.op === "fork") {
       expect(ok, "only-new-paths").toEqual(slot === null)
-      if (ok) s.slots[a.slot] = { ...s.slots[0]!, extra: a.extra }
+      const source = s.slots[0]!
+      if (ok) s.slots[a.slot] = { ...source, extra: a.extra ? source.extra : null }
       return
     }
     assert(ok === true, a.op)
     if (a.op === "remove") s.slots[a.slot] = null
     else if (a.op === "write") slot!.working = `edit-${++s.writes}`
+    else if (a.op === "write-extra") slot!.extra = `extra-${++s.writes}`
     else if (a.op === "stage") slot!.staged = slot!.working
     else slot!.working = slot!.staged
   },
@@ -362,5 +371,6 @@ export const forks = test<ForkAction, ForkState, { repo: typeof forkRepo }>({
     expect(actual.stages, "no-leaked-stage").toEqual([])
     if (actual.registered === 4) collect("three-agents")
     if (s.slots.some(slot => slot && slot.staged !== s.slots[0]!.staged)) collect("diverged")
+    if (s.slots.some(slot => slot && slot.extra !== null && slot.extra !== s.slots[0]!.extra)) collect("independent-extra")
   },
 })
