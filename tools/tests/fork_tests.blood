@@ -85,6 +85,21 @@ test "fork from a linked worktree preserves binary edits, renames, modes, links 
             let index = std.sys.Fs.read("$admin/index")?
             let _ = r.git(["sap", "fork", "--detach", "../wt"])?
             let dst = r.at(tmp.join("wt")?)
+            // Compare before any command can refresh stat fields. Ask Git
+            // to build a new v2 index from the same NUL-delimited records.
+            let actual = dst.git(["rev-parse", "--absolute-git-dir"])?.trim()
+            let reference = tmp.join("git.index")?
+            let records = r.git(["ls-files", "--stage", "-z"])?
+            let writer = r.clone()
+            writer.env.insert("GIT_INDEX_FILE", reference.clone())
+            let cmd = writer.command("git", ["-c", "index.version=2", "update-index", "-z", "--index-info"])
+            let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+            {
+                errdefer child.abort()
+                child.write_all(records)?
+            }
+            assert child.close()?.status is .Code { code: 0 }
+            assert std.sys.Fs.read("$actual/index")? == std.sys.Fs.read(reference)?
             assert dst.git(["branch", "--show-current"])?.is_empty()
             assert !std.sys.Fs.exists("${dst.dir}/empty")? && !std.sys.Fs.exists("${dst.dir}/keep")?
             assert std.sys.Fs.read_link("${dst.dir}/link")? == "binary"

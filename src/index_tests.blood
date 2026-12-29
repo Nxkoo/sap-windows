@@ -1,48 +1,54 @@
 namespace sap
 
-// Generate the entry area like a v2 writer: append fields, then zero-pad
-// each record until its length is a multiple of eight. Git owns the trailer.
+// Build the same entries as text and binary independently. The integration
+// suite compares the entire index, including its trailer, with Git's output.
 priv fn index_agrees(mut t: std.Tape) -> bool {
     let width = if t.pick(2) == 0 { 20u64 } else { 32u64 }
     let count = t.uint_span(1, 5)
-    let modes = [0o100644u32, 0o100755, 0o120000]
+    let modes = [("100644", 0o100644u32), ("100755", 0o100755), ("120000", 0o120000)]
     let names = ["a", "dir/λ", "a tab\tand\nnewline", "long/path with spaces/文"]
+    let info = ""
     let data = std.bytes.Writer.new()
     data.push_bytes("DIRC")
     data.push_u32_be(2)
     data.push_u32_be(count.to_u32())
-    let expected: Vec<(str, u32, u64)> = []
+    let expected: Vec<(str, u32, u64, Vec<u8>)> = []
     for i in 0..count {
         let start = data.len()
         let path = "$i${names[t.pick(names.len())]}${std.text.repeat("x", t.pick(9))}"
-        let mode = modes[t.pick(modes.len())]
+        let (mode_text, mode) = modes[t.pick(modes.len())]
+        let oid = Vec.filled(width, (i + 1).to_u8())
+        oid[t.pick(width)] = t.pick(256).to_u8()
+        info.push("$mode_text ${std.enc.hex_str(oid)} 0\t$path\0")
         data.resize(start + 24, 0)
         data.push_u32_be(mode)
         data.resize(start + 40, 0)
-        data.resize(data.len() + width, (i + 1).to_u8())
+        data.push_bytes(oid)
         data.push_u16_be(path.len().to_u16())
         data.push_bytes(path)
         data.push_u8(0)
         while (data.len() - start) % 8 != 0 { data.push_u8(0) }
-        expected.push((move path, mode, start))
+        expected.push((move path, mode, start, move oid))
+    }
+    let written = build_v2_index(info, width) ?? return false
+    if written.len() != data.len() + width || !std.bytes.eq(written.view_of()[..data.len()], data.view_of()) {
+        return false
     }
     data.resize(data.len() + width, 0)
     let entries = inventory(data.view_of(), width) ?? return false
     if entries.len() != count { return false }
     for i in 0..count {
-        let (path, mode, start) = expected[i]
+        let (path, mode, start, oid) = expected[i]
         if entries[i].path != path || entries[i].offset != start { return false }
         let ok = match (mode, entries[i].kind) {
             (0o100644, .Regular(0o666)) | (0o100755, .Regular(0o777)) | (0o120000, .Symlink) => true,
             _ => false,
         }
         if !ok { return false }
-        for byte in object_id(entries[i], data.view_of(), width) {
-            if byte != (i + 1).to_u8() { return false }
-        }
+        if !std.bytes.eq(object_id(entries[i], data.view_of(), width), oid) { return false }
     }
 
-    let (path, _, start) = expected[t.pick(count)]
+    let (path, _, start, _) = expected[t.pick(count)]
     let name = start + 42 + width
     let fault = t.pick(9)
     t.show("width", width)
