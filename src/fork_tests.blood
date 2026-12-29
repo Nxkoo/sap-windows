@@ -62,3 +62,30 @@ test "fork preserves literal paths and only feeds normal index entries to Git" {
 test "fork rejects truncated unsafe and flagged index entries" (seed: u64, mut t: std.Tape) {
     assert fork_records_agree(mut t)
 }
+
+test "direct v2 index writer matches inventory for sha1 and sha256 and rejects edge cases" {
+    for width in [20u64, 32u64] {
+        let oid_a = std.text.repeat("0a", width)
+        let oid_b = std.text.repeat("ff", width)
+        let info = "100644 $oid_a 0\ta/one.rs\0100755 $oid_b 0\tb/two\tλ\n\0"
+        let .Some(bytes) = build_v2_index(info, width) else { assert false; return }
+        let entries = inventory(bytes, width)?
+        assert entries.len() == 2
+        assert entries[0].path == "a/one.rs" && entries[0].kind is .Regular(0o666)
+        assert entries[1].path == "b/two\tλ\n" && entries[1].kind is .Regular(0o777)
+        assert std.enc.hex_str(object_id(entries[0], bytes, width)) == oid_a
+        assert std.enc.hex_str(object_id(entries[1], bytes, width)) == oid_b
+        // Empty index produces a valid 0-entry v2 index.
+        let .Some(empty) = build_v2_index("", width) else { assert false; return }
+        assert inventory(empty, width)?.is_empty()
+        // Unsorted records fall back to Git.
+        let unsorted = "100644 $oid_a 0\tb\0100644 $oid_b 0\ta\0"
+        assert build_v2_index(unsorted, width).is_none()
+        // Overlong paths (>= 0xfff) fall back to Git.
+        let long_path = std.text.repeat("a", 0xfff)
+        assert build_v2_index("100644 $oid_a 0\t$long_path\0", width).is_none()
+        assert build_v2_index("100644 $oid_a 1\ta\0", width).is_none()
+        assert build_v2_index("100644 $oid_a 0\ta\0100644 $oid_b 0\ta\0", width).is_none()
+        assert build_v2_index("100644 $oid_a 0\ta", width).is_none()
+    }
+}

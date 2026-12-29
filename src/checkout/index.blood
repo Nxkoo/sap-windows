@@ -1,7 +1,7 @@
 namespace sap
 
-// Only parse a private v2 index from `read-tree` or `update-index`.
-// Git owns source index formats, modes, object IDs, extensions and sorting.
+// Only parse a private v2 index. Git owns the source index and supplies
+// the paths, modes, object IDs and ordering used to build the private one.
 // Format: https://git-scm.com/docs/gitformat-index
 @derive(Copy)
 priv enum EntryKind { Regular(u16), Symlink }
@@ -111,4 +111,69 @@ priv fn index_trailer(mut index: std.bytes.Bytes, width: u64, git_rewrites: bool
         let id = std.crypto.sha256(index.view_of()[..end])
         index.copy_from_slice(end, id, 0, width)
     }
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') }
+    else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10) }
+    else { .None }
+}
+
+// Build a clean v2 Git index directly from validated `ls-files --stage -z`
+// records. Returns .None for long paths (>= 0xfff) or unsorted records so
+// the caller can fall back to `git update-index`.
+priv fn build_v2_index(info: [u8], hash_len: u64) -> Option<std.bytes.Bytes> {
+    if hash_len != 20 && hash_len != 32 { return .None }
+    let hex_len = hash_len * 2
+    let buf = std.bytes.Bytes.with_capacity(12 + info.len() + hash_len + 64)
+    buf.push_u32_be(0x44495243)
+    buf.push_u32_be(2)
+    buf.push_u32_be(0)
+    let count = 0u32
+    let at = 0u64
+    let prev_start = 0u64
+    let prev_end = 0u64
+    let has_prev = false
+    let zeros: [u8; 24] = [0; 24]
+    while at < info.len() {
+        let end = std.bytes.find_byte(info, at, info.len(), 0)
+        // Format: "<6-mode> <hex-oid> 0\t<path>\0"
+        let path_start = at + 10 + hex_len
+        if end == info.len() || path_start >= end
+            || !std.bytes.eq(info[path_start - 3..path_start], " 0\t") { return .None }
+        let path_len = end - path_start
+        if path_len == 0 || path_len >= 0xfff { return .None }
+        if has_prev && !(std.bytes.cmp(info[prev_start..prev_end], info[path_start..end]) is .Less) {
+            return .None
+        }
+        prev_start = path_start
+        prev_end = end
+        has_prev = true
+        let mode: u32 = if std.bytes.eq(info[at..at + 7], "100644 ") { 0o100644 }
+            else if std.bytes.eq(info[at..at + 7], "100755 ") { 0o100755 }
+            else if std.bytes.eq(info[at..at + 7], "120000 ") { 0o120000 }
+            else { return .None }
+        let entry_start = buf.len()
+        // 24 bytes zeroed stat (ctime, mtime, dev, ino), mode, 12 bytes zeroed (uid, gid, size).
+        buf.push_bytes(zeros)
+        buf.push_u32_be(mode)
+        buf.push_bytes(zeros[..12])
+        let oid_start = at + 7
+        for i in 0..hash_len {
+            let hi = hex_nibble(info[oid_start + 2 * i])?
+            let lo = hex_nibble(info[oid_start + 2 * i + 1])?
+            buf.push_byte((hi << 4) | lo)
+        }
+        buf.push_u16_be(path_len.to_u16())
+        buf.push_bytes(info[path_start..end])
+        let pad = 8 - ((buf.len() - entry_start) % 8)
+        buf.push_bytes(zeros[..pad])
+        count += 1
+        at = end + 1
+    }
+    buf.put_u32_be(8, count)
+    let trailer: [u8; 32] = [0; 32]
+    buf.push_bytes(trailer[..hash_len])
+    index_trailer(mut buf, hash_len, false)
+    .Some(move buf)
 }

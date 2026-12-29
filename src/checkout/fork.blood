@@ -98,26 +98,29 @@ priv fn check_fork_blobs(stage: Stage, info: [u8], width: u64) needs { std.sys.P
 
 priv fn build_fork_index(repo: Repo, stage: Stage, info: [u8])
     needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Problem, std.sys.IoError } {
-    if info.is_empty() {
-        let _ = capture(staged(stage, ["read-tree", "--empty"]))?
+    let width = repo.commit.len() / 2
+    let entries = if build_v2_index(info, width) is .Some(bytes) {
+        std.sys.Fs.write_atomic(stage.index, bytes)?
+        inventory(bytes, width)?
     } else {
         let _ = feed(staged(stage, ["update-index", "-z", "--index-info"]), info)?
+        inventory(std.sys.Fs.read(stage.index)?, width)?
     }
     // ls-files represents intent-to-add as a staged empty blob. Compare
     // Git's view of the staged changes as well as the actual index records.
     let diff: Vec<str> = ["diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z",
         "--no-ext-diff", "--no-textconv", "--ita-invisible-in-index", repo.commit.clone(), "--"]
-    let (source, copy, records, _) = all {
+    let (source, copy, records, _, attrs) = all {
         capture(fork_source(repo, diff.clone()), true)?,
         capture(staged(stage, diff.clone()), true)?,
         capture(staged(stage, ["ls-files", "--stage", "-z"]), true)?,
         check_fork_blobs(stage, info, repo.commit.len())?,
+        attributes(stage, entries)?,
     }
     if source != copy || !std.bytes.eq(info, records) {
         fail Problem { why: "index changed or contains intent-to-add entries; stage or unstage them first" }
     }
-    let entries = inventory(std.sys.Fs.read(stage.index)?, repo.commit.len() / 2)?
-    let _ = conversions(attributes(stage, entries)?)?
+    let _ = conversions(attrs)?
 }
 
 priv fn fork_root(repo: Repo) -> std.os.DirFd needs { std.os.Libc } fails { Problem } {
