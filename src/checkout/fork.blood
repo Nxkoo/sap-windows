@@ -153,24 +153,78 @@ priv fn fork_names(dir: std.os.DirFd, prefix: str, mut names: Set<str>)
     for entry in move entries { names.insert("$prefix${entry.name}") }
 }
 
-priv fn fork_parents(repo: Repo, stage: Stage, files: Vec<ForkFile>)
-    needs { std.sys.Fs, std.os.Libc } fails { Problem, std.sys.IoError } {
-    // Make each exact spelling once, before creating any files or links.
-    // Exclusive mkdir also rejects aliases on case-insensitive volumes.
-    let seen: Set<str> = Set.new()
+priv fn fork_directories(files: Vec<ForkFile>) -> Vec<Directory> {
+    let dirs: Vec<Directory> = [Directory { path: "" }]
+    let by_path: Map<str, u64> = Map.new()
+    by_path.insert("", 0)
+    for i in 0..files.len() {
+        if files[i].before.is_none() { continue }
+        let parent = std.path.parent_view(files[i].path) ?? ""
+        add_file(mut dirs, mut by_path, parent, i)
+    }
+    count_files(mut dirs)
+    dirs
+}
+
+priv fn same_fork_file(st: std.sys.Stat, meta: EntryMeta) -> bool {
+    st.kind is .File && meta.kind is .File && meta.dev.to_u64() == st.dev && meta.inode == st.inode
+        && (st.mode & 0o7777) == (meta.mode & 0o7777) && meta.len == st.len && meta.nlink == st.nlink
+        && st.modified.ns / 1_000_000_000 == meta.modified_sec && st.modified.ns % 1_000_000_000 == meta.modified_nsec.to_i64()
+        && st.changed.ns / 1_000_000_000 == meta.changed_sec && st.changed.ns % 1_000_000_000 == meta.changed_nsec.to_i64()
+}
+
+// Only visit directories from the selected file list. Even an ignored
+// file or an empty directory outside that list rules out a subtree clone.
+// Reuse the include scanner and verifier for permissions, xattrs and names.
+priv fn fork_subtree(repo: Repo, dirs: Vec<Directory>, start: u64, files: Vec<ForkFile>,
+                     tree: std.sys.Stat, common: std.sys.Stat, mut buf: std.bytes.Bytes) -> Option<Vec<IncludedDir>>
+    needs { std.os.Libc, Darwin } {
+    let pending: Vec<u64> = [start]
+    let plan: Vec<IncludedDir> = []
+    while !pending.is_empty() {
+        let i = pending.pop() ?? return .None
+        let dir = scan_include_with_buf(repo.root, dirs[i].path, 0, tree.dev, .Some(tree.mode & 0o777), mut buf)
+            ?? return .None
+        if !dir.eligible || dir.meta.file_id() == common.file_id()
+            || dir.children.len() != dirs[i].files.len() + dirs[i].children.len() { return .None }
+        let names: Map<str, u64> = Map.with_capacity(dir.children.len())
+        for k in 0..dir.children.len() { names.insert(dir.children[k].name.clone(), k) }
+        for id in dirs[i].files {
+            let name = std.path.file_name_view(files[id].path)?
+            let k = names.get_cloned_str(name)?
+            let .Some(st) = files[id].before else { return .None }
+            if !same_fork_file(st, dir.children[k].meta) { return .None }
+        }
+        for child in dirs[i].children {
+            let name = std.path.file_name_view(dirs[child].path)?
+            let k = names.get_cloned_str(name)?
+            if !(dir.children[k].meta.kind is .Dir) { return .None }
+            pending.push(child)
+        }
+        plan.push(move dir)
+    }
+    .Some(move plan)
+}
+
+priv fn fork_parents(repo: Repo, stage: Stage, files: Vec<ForkFile>, watcher: std.sys.SignalWatcher)
+    -> (Vec<u64>, u64) needs { Checkout } fails { Problem, std.sys.IoError, Cancelled } {
+    let dirs = fork_directories(files)
+    let cloned = Vec.filled(dirs.len(), false)
+    let remaining: Vec<u64> = []
+    let bulk = !enabled("SAP_NO_BULK")
+    let total = 0u64
+    let buf = std.bytes.Bytes.zeroed(32768)
     let names: Set<str> = Set.new()
     let root = fork_root(repo)?
     defer root.close_quiet()
     fork_names(root, "", mut names)?
-    let common = std.sys.Fs.stat(repo.common)?.file_id()
-    for file in files {
-        if file.before.is_none() { continue }
-        let path: view str = file.path
-        let start = 0u64
-        while (try path.find_from("/", start)) is .Ok(i) {
-            let parent: view str = path[..i]
-            start = i + 1
-            if !seen.insert_str_view(parent) { continue }
+    let common = std.sys.Fs.stat(repo.common)?
+    let tree = std.sys.Fs.stat(stage.tree)?
+    for i in 0..dirs.len() {
+        if cloned[dirs[i].parent] { cloned[i] = true; continue }
+        if i != 0 {
+            check_signal(watcher)?
+            let parent: view str = dirs[i].path
             if !names.contains(parent) { fail Problem { why: "directory spelling changed: $parent" } }
             let from = "${repo.root}/$parent"
             let src = open_dir(from) catch {
@@ -182,15 +236,36 @@ priv fn fork_parents(repo: Repo, stage: Stage, files: Vec<ForkFile>)
             }
             let nested = try src.fstatat(".git", std.os.AT_SYMLINK_NOFOLLOW)
             let meta = std.sys.stat_meta(raw)
-            if meta.file_id() == common
+            if meta.file_id() == common.file_id()
                 || !(nested is .Err(std.os.Errno { code }) && code == std.os.ENOENT) {
                 fail Problem { why: "nested repository: $parent" }
+            }
+            if bulk && dirs[i].total >= 4
+                && fork_subtree(repo, dirs, i, files, tree, common, mut buf) is .Some(plan)
+                && plan[0].meta == meta
+                && (try clone_fd(src.raw_fd(), "${stage.tree}/$parent")).is_ok() {
+                // A failed syscall allows a per-file retry. A successful
+                // clone must pass every check or we discard the stage.
+                for dir in plan {
+                    check_cloned_dir_with_buf(dir, stage.tree, mut buf) catch {
+                        std.os.Errno { code } => fail Problem { why: "cannot verify ${dir.path} (errno $code)" },
+                        _ => ?,
+                    }
+                }
+                cloned[i] = true
+                total += dirs[i].total
+                continue
             }
             fork_names(src, "$parent/", mut names)?
             std.sys.Fs.create_dir_mode("${stage.tree}/$parent", (meta.mode & 0o777).to_u32())?
         }
-        if !names.contains(path) { fail Problem { why: "file spelling changed: $path" } }
+        for id in dirs[i].files {
+            let path: view str = files[id].path
+            if !names.contains(path) { fail Problem { why: "file spelling changed: $path" } }
+            remaining.push(id)
+        }
     }
+    (move remaining, total)
 }
 
 priv fn clone_fork_file(repo: Repo, stage: Stage, file: ForkFile)
@@ -249,16 +324,18 @@ priv fn check_fork_links(stage: Stage, files: Vec<ForkFile>)
 }
 
 priv fn clone_fork_files(repo: Repo, stage: Stage, files: Vec<ForkFile>, watcher: std.sys.SignalWatcher)
-    needs { Checkout } fails { Problem, std.sys.IoError, Cancelled } {
-    fork_parents(repo, stage, files)?
+    -> u64 needs { Checkout } fails { Problem, std.sys.IoError, Cancelled } {
+    let (remaining, bulk) = fork_parents(repo, stage, files, watcher)?
     check_signal(watcher)?
-    let copies: Vec<Result<(), Problem>> = std.tasks.par_map_dynamic(files.view_of(), 1) { file =>
+    let copies: Vec<Result<(), Problem>> = std.tasks.par_map_dynamic(remaining.view_of(), 1) { id =>
+        let file = files[id]
         try { clone_fork_file(repo, stage, file)?; .Ok(()) } catch {
             std.os.Errno { code } => .Err(Problem { why: "cannot clone ${file.path} (errno $code)" }),
             Problem { why } => .Err(Problem { why }),
         }
     }
     for copy in move copies { copy? }
+    bulk
 }
 
 priv fn prepare_fork(repo: Repo, stage: Stage, contents: Contents, watcher: std.sys.SignalWatcher, mut timings: Timer)
@@ -283,22 +360,23 @@ priv fn prepare_fork(repo: Repo, stage: Stage, contents: Contents, watcher: std.
     empty.tree = "${stage.dir}/empty"
     std.sys.Fs.create_dir(empty.tree)?
     mark(mut timings, "fork-scan")
-    scope {
+    let bulk = scope {
         let build = fork {
             build_fork_index(repo, empty, info) catch {
                 std.sys.IoError { path, kind } => fail Problem { why: "$path: ${kind.message()}" },
                 _ => ?,
             }
         }
-        {
+        let copied = {
             errdefer std.tasks.Task.cancel(move build)
             clone_fork_files(repo, stage, files, watcher)?
         }
         std.tasks.Task.join(move build)?
+        copied
     }
     check_signal(watcher)?
     mark(mut timings, "fork-index-and-files")
-    (ForkState { index, listing: move listing, files: move files }, Counts { shared: count, total: count, bulk: 0 })
+    (ForkState { index, listing: move listing, files: move files }, Counts { shared: count, total: count, bulk })
 }
 
 // Best-effort snapshot: another writer can still race the last check.

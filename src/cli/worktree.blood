@@ -216,7 +216,7 @@ priv fn registered(repo: Repo, stage: Stage, dest: str, args: Vec<str>, mode: Wo
     if req.contents is .Clean {
         trace("APFS: ${counts.shared} cloned, ${counts.total - counts.shared} written by Git (attempted ${counts.bulk} in directory clones)")
     } else {
-        trace("APFS: forked ${counts.shared} regular files and preserved the index")
+        trace("APFS: forked ${counts.shared} regular files and preserved the index (${counts.bulk} in directory clones)")
     }
     0
 }
