@@ -356,7 +356,7 @@ export const forks = test<ForkAction, ForkState, { repo: typeof forkRepo }>({
     else slot!.working = slot!.staged
   },
   check({ state: s, snapshots: { repo: actual }, collect }) {
-    expect(actual.slots, "copies-and-indexes").toEqual(s.slots)
+    expect(actual.slots, "copies-and-indexes").toEqual([...s.slots])
     expect(actual.registered, "registrations").toEqual(s.slots.filter(Boolean).length)
     assert(actual.unchanged, "source-index-and-print-path")
     expect(actual.stages, "no-leaked-stage").toEqual([])
