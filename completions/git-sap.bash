@@ -5,7 +5,7 @@ _git_sap() {
     action=${words[idx+1]}
     COMPREPLY=()
     if (( cword == idx + 1 )); then
-        candidates='new add list remove warm cool doctor help --version -h --help'
+        candidates='new add fork list remove warm cool doctor help --version -h --help'
     elif [[ $prev == --from || ( $action == warm && $cword == "$((idx+2))" ) ]]; then
         local refs=(refs/heads)
         [[ $prev == --from ]] && refs+=(refs/remotes refs/tags)
@@ -19,6 +19,7 @@ _git_sap() {
     else
         case $action in
             new|add) candidates='-b --detach --from --include --print-path -h' ;;
+            fork) candidates='-b --detach --untracked --include --print-path -h' ;;
             list) candidates='--porcelain -z --verbose' ;;
             remove) candidates='--force' ;;
             warm) candidates='--slots' ;;

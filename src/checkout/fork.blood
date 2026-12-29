@@ -1,0 +1,292 @@
+namespace sap
+
+// The index and the working files are two independent versions. Ask Git
+// for stage-zero entries, never write the source index, and never send
+// unstaged bytes through Git's filters or object store.
+priv struct ForkFile {
+    path: str,
+    untracked: bool,
+    before: Option<std.sys.Stat> = .None,
+}
+
+priv struct ForkState {
+    index: std.sys.Stat,
+    listing: str,
+    files: Vec<ForkFile>,
+}
+
+priv fn fork_source(repo: Repo, move args: Vec<str>) -> std.sys.Command {
+    let cmd = git(["--no-optional-locks", "-C", repo.root.clone(), "-c", "core.fsmonitor=false"])
+    cmd.args.append_move(move args)
+    cmd
+}
+
+priv fn fork_listing(repo: Repo, contents: Contents) -> str
+    needs { std.sys.Process } fails { Problem, std.sys.IoError } {
+    let args: Vec<str> = ["ls-files", "--cached", "--stage", "-v", "-z"]
+    if contents is .WithUntracked { args.append_move(["--others", "--exclude-standard"]) }
+    capture(fork_source(repo, move args), true)?
+}
+
+// -v tags normal tracked entries with H, untracked files with ?. Refuse
+// conflicts, assume-unchanged and skip-worktree rather than losing flags.
+priv fn fork_entries(listing: str, width: u64) -> (Vec<ForkFile>, std.bytes.Bytes) fails { Problem } {
+    let files: Vec<ForkFile> = []
+    let info = std.bytes.Bytes.with_capacity(listing.len())
+    let cursor = 0u64
+    while cursor < listing.len() {
+        let end = listing.find_from("\0", cursor) ?? fail Problem { why: "truncated Git file list" }
+        let row: view str = listing[cursor..end]
+        cursor = end + 1
+        let untracked = row.starts_with("? ")
+        let path: view str = if untracked {
+            row[2..row.len()]
+        } else {
+            if !row.starts_with("H ") {
+                fail Problem { why: "resolve conflicts and clear skip-worktree or assume-unchanged entries first" }
+            }
+            let tab = row.find("\t") ?? fail Problem { why: "invalid Git index record" }
+            // "H 100644 <oid> 0<TAB><path>" (also executable and symlink modes).
+            if tab != width + 11 || !row[..tab].ends_with(" 0")
+                || !(row.starts_with("H 100644 ") || row.starts_with("H 100755 ") || row.starts_with("H 120000 ")) {
+                fail Problem { why: "submodule or unsupported index entry" }
+            }
+            for i in 9..tab - 2 {
+                let c = row.byte(i)
+                if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+                    fail Problem { why: "invalid Git object ID" }
+                }
+            }
+            info.push_str(row[2..row.len()])
+            info.push_byte(0)
+            row[tab + 1..row.len()]
+        }
+        if !safe_path(path) { fail Problem { why: "unsafe path or nested repository: $path" } }
+        files.push(ForkFile { path: path.to_owned(), untracked })
+    }
+    (move files, move info)
+}
+
+priv fn fork_index(repo: Repo) -> std.sys.Stat needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if std.sys.Fs.exists("${repo.admin}/index.lock")? { fail Problem { why: "source index is locked" } }
+    let st = std.sys.Fs.lstat("${repo.admin}/index")?
+    if !(st.kind is .File) { fail Problem { why: "expected a regular source index" } }
+    st
+}
+
+// update-index accepts even missing objects and non-blob IDs. Check the
+// validated index-info records in one local batch before installing them.
+priv fn check_fork_blobs(stage: Stage, info: [u8], width: u64) needs { std.sys.Process }
+    fails { Problem, std.sys.IoError } {
+    let ids = std.bytes.Bytes.new()
+    let at = 0u64
+    let count = 0u64
+    while at < info.len() {
+        let end = std.bytes.find_byte(info, at, info.len(), 0)
+        if end == info.len() || end < at + 7 + width { fail Problem { why: "incomplete index entry" } }
+        ids.push_bytes(info[at + 7..at + 7 + width])
+        ids.push_byte('\n')
+        count += 1
+        at = end + 1
+    }
+    if count == 0 { return }
+    let cmd = staged(stage, ["--no-lazy-fetch", "cat-file", "--buffer", "--batch-check=%(objecttype)"])
+    if feed(cmd, ids)? != std.text.repeat("blob\n", count) {
+        fail Problem { why: "missing or invalid staged blob" }
+    }
+}
+
+priv fn build_fork_index(repo: Repo, stage: Stage, info: [u8])
+    needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Problem, std.sys.IoError } {
+    if info.is_empty() {
+        let _ = capture(staged(stage, ["read-tree", "--empty"]))?
+    } else {
+        let _ = feed(staged(stage, ["update-index", "-z", "--index-info"]), info)?
+    }
+    // ls-files represents intent-to-add as a staged empty blob. Compare
+    // Git's view of the staged changes as well as the actual index records.
+    let diff: Vec<str> = ["diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z",
+        "--no-ext-diff", "--no-textconv", "--ita-invisible-in-index", repo.commit.clone(), "--"]
+    let (source, copy, records, _) = all {
+        capture(fork_source(repo, diff.clone()), true)?,
+        capture(staged(stage, diff.clone()), true)?,
+        capture(staged(stage, ["ls-files", "--stage", "-z"]), true)?,
+        check_fork_blobs(stage, info, repo.commit.len())?,
+    }
+    if source != copy || !std.bytes.eq(info, records) {
+        fail Problem { why: "index changed or contains intent-to-add entries; stage or unstage them first" }
+    }
+    let entries = inventory(std.sys.Fs.read(stage.index)?, repo.commit.len() / 2)?
+    let _ = conversions(attributes(stage, entries)?)?
+}
+
+// Open the parent without following any component. Only ENOENT is a
+// deletion. A symlink, permission error or directory replacing a file
+// must never turn into a silent deletion or a read outside the checkout.
+priv fn fork_stat(root: str, path: str) -> Option<std.sys.Stat> needs { std.os.Libc } fails { Problem } {
+    let base = std.path.parent_view(path) ?? ""
+    let name = std.path.file_name_view(path) ?? fail Problem { why: "invalid path: $path" }
+    let raw = try {
+        let dir = open_dir("$root/$base")?
+        defer dir.close_quiet()
+        dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)?
+    } catch {
+        std.os.Errno { code } if code == std.os.ENOENT => return .None,
+        std.os.Errno { code } => fail Problem { why: "cannot inspect $path (errno $code)" },
+    }
+    let st = std.sys.stat_meta(raw)
+    if !(st.kind is .File || st.kind is .Symlink) || st.mode & 0o6000 != 0 || std.sys.stat_flags(raw) != 0 {
+        fail Problem { why: "unsupported file type or metadata: $path" }
+    }
+    .Some(st)
+}
+
+// A successful lookup on APFS can refer to a differently spelled file.
+// Check the names of selected children without descending into other trees.
+priv fn fork_names(dir: std.os.DirFd, prefix: str, mut names: Set<str>)
+    needs { std.os.Libc } fails { Problem } {
+    let entries = dir.list_dir() catch {
+        std.os.Errno { .. } => fail Problem { why: "cannot list source directory: $prefix" },
+    }
+    for entry in move entries { names.insert("$prefix${entry.name}") }
+}
+
+priv fn fork_parents(repo: Repo, stage: Stage, files: Vec<ForkFile>)
+    needs { std.sys.Fs, std.os.Libc } fails { Problem, std.sys.IoError } {
+    // Make each exact spelling once, before creating any files or links.
+    // Exclusive mkdir also rejects aliases on case-insensitive volumes.
+    let seen: Set<str> = Set.new()
+    let names: Set<str> = Set.new()
+    let root = open_dir(repo.root) catch {
+        std.os.Errno { .. } => fail Problem { why: "cannot open worktree root" },
+    }
+    defer root.close_quiet()
+    fork_names(root, "", mut names)?
+    let common = std.sys.Fs.stat(repo.common)?.file_id()
+    for file in files {
+        if file.before.is_none() { continue }
+        let path: view str = file.path
+        let start = 0u64
+        while (try path.find_from("/", start)) is .Ok(i) {
+            let parent: view str = path[..i]
+            start = i + 1
+            if !seen.insert_str_view(parent) { continue }
+            if !names.contains(parent) { fail Problem { why: "directory spelling changed: $parent" } }
+            let from = "${repo.root}/$parent"
+            let src = open_dir(from) catch {
+                std.os.Errno { .. } => fail Problem { why: "unsafe source directory: $parent" },
+            }
+            defer src.close_quiet()
+            let raw = src.borrow().fstat() catch {
+                std.os.Errno { .. } => fail Problem { why: "cannot inspect $parent" },
+            }
+            let nested = try src.fstatat(".git", std.os.AT_SYMLINK_NOFOLLOW)
+            let meta = std.sys.stat_meta(raw)
+            if meta.file_id() == common
+                || !(nested is .Err(std.os.Errno { code }) && code == std.os.ENOENT) {
+                fail Problem { why: "nested repository: $parent" }
+            }
+            fork_names(src, "$parent/", mut names)?
+            std.sys.Fs.create_dir_mode("${stage.tree}/$parent", (meta.mode & 0o777).to_u32())?
+        }
+        if !names.contains(path) { fail Problem { why: "file spelling changed: $path" } }
+    }
+}
+
+priv fn clone_fork_file(repo: Repo, stage: Stage, file: ForkFile)
+    needs { std.os.Libc, Darwin, std.sys.FsSys } fails { Problem, std.os.Errno } {
+    let .Some(st) = file.before else { return }
+    let path: view str = file.path
+    let base = std.path.parent_view(path) ?? ""
+    let name = std.path.file_name_view(path) ?? fail Problem { why: "invalid path: $path" }
+    let src = open_dir("${repo.root}/$base")?
+    defer src.close_quiet()
+    if st.kind is .Symlink {
+        let bytes: [u8; 1024] = [0; 1024]
+        let n = std.os.readlinkat(src, name, mut bytes)?
+        let target = std.bytes.to_str(bytes[..n]) ?? fail Problem { why: "non-UTF-8 symlink: $path" }
+        let depth = file.path.split_views("/").len() - 1
+        if n == bytes.len() || !stays_inside(target, depth) {
+            fail Problem { why: "unsafe symlink: $path" }
+        }
+        for component in target.split_views("/") {
+            if std.text.eq_ignore_ascii_case(component, ".git") {
+                fail Problem { why: "symlink into Git metadata: $path" }
+            }
+        }
+        let dst = open_dir("${stage.tree}/$base")?
+        defer dst.close_quiet()
+        std.os.symlinkat(target, dst, name)?
+        return
+    }
+    let fd = included_file(src, base, name, st)?
+    defer std.os.close_quiet(move fd)
+    let dest = "${stage.tree}/$path"
+    clone_fd(fd.borrow().raw_fd(), dest)?
+    let copy = std.sys.stat_meta(snapshot(dest)?)
+    if copy.len != st.len || copy.mode != st.mode || copy.modified != st.modified
+        || copy.nlink != 1 || copy.file_id() == st.file_id() {
+        fail Problem { why: "unexpected clone metadata: $path" }
+    }
+}
+
+// A chain such as dir/up -> .. and link -> dir/up/../outside can escape
+// even when each target passes the lexical check. Inspect the final tree
+// after --include. A direct link may dangle (e.g. an unstaged deletion).
+priv fn check_fork_links(stage: Stage, files: Vec<ForkFile>)
+    needs { std.os.Libc, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    for file in files {
+        if !(file.before is .Some(st) && st.kind is .Symlink) { continue }
+        let target = std.sys.Fs.read_link("${stage.tree}/${file.path}")?
+        let base = std.path.parent_view(file.path) ?? ""
+        let fd = std.os.open("${stage.tree}/$base/$target", O_NOFOLLOW_ANY | std.os.O_NONBLOCK, 0) catch {
+            std.os.Errno { code } if code == std.os.ENOENT => continue,
+            std.os.Errno { .. } => fail Problem { why: "unsafe or indirect symlink: ${file.path}" },
+        }
+        std.os.close_quiet(move fd)
+    }
+}
+
+priv fn prepare_fork(repo: Repo, stage: Stage, contents: Contents, watcher: std.sys.SignalWatcher, mut timings: Timer)
+    -> (ForkState, Counts) needs { Checkout } fails { Problem, std.sys.IoError, Cancelled } {
+    let index = fork_index(repo)?
+    let listing = fork_listing(repo, contents)?
+    let (files, info) = fork_entries(listing, repo.commit.len())?
+    let count = 0u64
+    for i in 0..files.len() {
+        if i % 256 == 0 { check_signal(watcher)? }
+        let st = fork_stat(repo.root, files[i].path)?
+        if st.is_none() && files[i].untracked { fail Problem { why: "untracked file disappeared: ${files[i].path}" } }
+        if st is .Some(meta) && meta.kind is .File { count += 1 }
+        files[i].before = st
+    }
+    std.sys.Fs.create_dir(stage.tree)?
+    build_fork_index(repo, stage, info)?
+    mark(mut timings, "fork-index")
+    fork_parents(repo, stage, files)?
+    check_signal(watcher)?
+    let copies: Vec<Result<(), Problem>> = std.tasks.par_map_dynamic(files.view_of(), 1) { file =>
+        try { clone_fork_file(repo, stage, file)?; .Ok(()) } catch {
+            std.os.Errno { code } => .Err(Problem { why: "cannot clone ${file.path} (errno $code)" }),
+            Problem { why } => .Err(Problem { why }),
+        }
+    }
+    for copy in move copies { copy? }
+    check_signal(watcher)?
+    mark(mut timings, "fork-files")
+    (ForkState { index, listing: move listing, files: move files }, Counts { shared: count, total: count, bulk: 0 })
+}
+
+// Best-effort snapshot: another writer can still race the last check.
+// In particular, repeat discovery *after* waiting for the common lock.
+priv fn recheck_fork(repo: Repo, state: ForkState, contents: Contents)
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { Problem, std.sys.IoError } {
+    for file in state.files {
+        if fork_stat(repo.root, file.path)? != file.before {
+            fail Problem { why: "source changed during fork: ${file.path}" }
+        }
+    }
+    if fork_listing(repo, contents)? != state.listing || fork_index(repo)? != state.index {
+        fail Problem { why: "source index or file list changed during fork" }
+    }
+}

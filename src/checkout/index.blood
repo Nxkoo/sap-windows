@@ -1,7 +1,7 @@
 namespace sap
 
-// Only parse a brand new v2 index from `read-tree`. The source's real index
-// is never opened. Git owns paths, modes, object IDs, extensions and sorting.
+// Only parse a private v2 index from `read-tree` or `update-index`.
+// Git owns source index formats, modes, object IDs, extensions and sorting.
 // Format: https://git-scm.com/docs/gitformat-index
 @derive(Copy)
 priv enum EntryKind { Regular(u16), Symlink }

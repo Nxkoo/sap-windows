@@ -136,7 +136,7 @@ priv fn options_round_trip(mut t: std.Tape) -> bool {
     for unit in move base {
         for word in move unit { expected_args.push(move word) }
     }
-    let (args, selected, start, print) = split_options(words) ?? return false
+    let (args, selected, start, print, _) = split_options(words) ?? return false
     args == expected_args && selected == dirs && start == from_rev && print == print_path
 }
 

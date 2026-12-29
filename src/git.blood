@@ -160,7 +160,7 @@ priv struct Stage {
 }
 
 // Scope the index override to each Git child. A fresh index has no donor
-// stat data, skip-worktree bits, fsmonitor hints or staged changes.
+// stat data, skip-worktree bits or fsmonitor hints.
 priv fn staged(stage: Stage, move args: Vec<str>) -> std.sys.Command {
     let cmd = std.sys.command("git")
     cmd.cwd = stage.tree.clone()
