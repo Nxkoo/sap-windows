@@ -17,14 +17,14 @@ test "command help and usage errors work outside a repository" {
         }
         let doctor = execute(r.command("git", ["sap", "doctor"]), true)?
         assert doctor.stdout.contains("git version") && doctor.stdout.contains("inside a worktree")
-        for action in ["new", "add", "warm", "cool", "doctor"] {
+        for action in ["new", "add", "fork", "warm", "cool", "doctor"] {
             for flag in ["-h", "--help"] {
                 let out = execute(r.command("git", ["sap", action.clone(), flag.clone()]))?
                 assert out.stdout == help
                 assert out.stderr.is_empty()
             }
         }
-        for action in ["new", "add"] {
+        for action in ["new", "add", "fork"] {
             let missing = execute(r.command("git", ["sap", action.clone()]), true)?
             assert missing.status is .Code { code: 129 }
             assert missing.stdout.is_empty()

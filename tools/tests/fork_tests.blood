@@ -1,0 +1,333 @@
+namespace tools
+
+// Compare the two layers independently, including binary patches, rather
+// than checking only the final file or the two-letter status code.
+priv fn compare_fork(src: Run, dst: Run)
+    needs { std.sys.Process, std.sys.Stdio, std.r#test.Asserts } fails { Fault, std.sys.IoError } {
+    assert dst.rev()? == src.rev()?
+    let queries: Vec<Vec<str>> = [
+        ["ls-files", "--stage", "-z"],
+        ["diff", "--cached", "--binary", "--no-renames"],
+        ["diff", "--binary", "--no-renames"],
+    ]
+    for args in queries {
+        assert src.git(args.clone())? == dst.git(args.clone())?
+    }
+}
+
+priv fn start_fork(r: Run, n: u64) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    std.sys.spawn_io(r.command("git", ["sap", "fork", "-b", "try/$n", "--print-path"]), std.sys.SpawnOptions.piped())?
+}
+
+test "fork keeps the index and worktree independent across three simultaneous checkouts" {
+    provide { std.sys.Host, std.os.Libc, Darwin } {
+        let tmp = std.r#test.TempDir.with_prefix("sap-fork-three-")?
+        defer tmp.close()?
+        let r = seed(tmp.path())?
+        put("${r.dir}/file", "staged\n")?
+        let _ = r.git(["add", "file"])?
+        put("${r.dir}/file", "staged\nunstaged\n")?
+        put("${r.dir}/private", "do not copy")?
+        let index = std.sys.Fs.read("${r.dir}/.git/index")?
+        let cmd = r.at("${r.dir}/dir")
+        let a = start_fork(cmd, 1)?
+        let b = { errdefer a.abort(); start_fork(cmd, 2)? }
+        let c = { errdefer a.abort(); errdefer b.abort(); start_fork(cmd, 3)? }
+        let first = { errdefer b.abort(); errdefer c.abort(); a.close()? }
+        let second = { errdefer c.abort(); b.close()? }
+        let results = [move first, move second, c.close()?]
+        for n in 1..4 {
+            let out = results[n - 1]
+            let dst = r.at("${r.dir}-try-$n")
+            assert out.status is .Code { code: 0 } && out.stdout == "${std.sys.Fs.resolve(dst.dir)?}\n"
+            assert dst.git(["branch", "--show-current"])? == "try/$n\n"
+            assert !std.sys.Fs.exists("${dst.dir}/private")?
+            assert text("${dst.dir}/file")? == "staged\nunstaged\n"
+            assert dst.git(["show", ":file"])? == "staged\n"
+            assert allocation("${dst.dir}/keep")?.clone_id == allocation("${r.dir}/keep")?.clone_id
+            compare_fork(r, dst)?
+            put("${dst.dir}/file", "agent $n\n")?
+            let _ = dst.git(["add", "file"])?
+        }
+        for i in 1..4 {
+            let dst = r.at("${r.dir}-try-$i")
+            assert dst.git(["show", ":file"])? == "agent $i\n"
+            assert text("${dst.dir}/file")? == "agent $i\n"
+        }
+        assert text("${r.dir}/file")? == "staged\nunstaged\n"
+        assert std.sys.Fs.read("${r.dir}/.git/index")? == index
+        assert matching("${r.dir}/.git", "sap-stage-")?.is_empty()
+        assert r.git(["stash", "list"])?.is_empty()
+    }
+}
+
+test "fork from a linked worktree preserves binary edits, renames, modes, links and deletions" {
+    provide { std.sys.Host, std.os.Libc } {
+        for format in ["sha1", "sha256"] {
+            let tmp = std.r#test.TempDir.with_prefix("sap-fork-index-")?
+            defer tmp.close()?
+            let primary = seed(tmp.path(), format)?
+            let _ = primary.git(["worktree", "add", "-qd", "../source"])?
+            let r = primary.at(tmp.join("source")?)
+            let name = "dir/a\tλ\nb"
+            let _ = r.git(["mv", "file", name.clone()])?
+            let _ = r.git(["rm", "-q", "keep"])?
+            put("${r.dir}/binary", "a\0b")?
+            put("${r.dir}/empty", "")?
+            let _ = r.git(["add", "binary", "empty"])?
+            put("${r.dir}/binary", "b\0a\0c")?
+            put("${r.dir}/$name", "edited after rename\n")?
+            chmod("${r.dir}/dir/tool", 0o644)?
+            std.sys.Fs.remove("${r.dir}/link")?
+            std.sys.Fs.symlink("binary", "${r.dir}/link")?
+            std.sys.Fs.remove("${r.dir}/empty")?
+            let admin = r.git(["rev-parse", "--absolute-git-dir"])?.trim()
+            let index = std.sys.Fs.read("$admin/index")?
+            let _ = r.git(["sap", "fork", "--detach", "../wt"])?
+            let dst = r.at(tmp.join("wt")?)
+            assert dst.git(["branch", "--show-current"])?.is_empty()
+            assert !std.sys.Fs.exists("${dst.dir}/empty")? && !std.sys.Fs.exists("${dst.dir}/keep")?
+            assert std.sys.Fs.read_link("${dst.dir}/link")? == "binary"
+            assert text("${dst.dir}/binary")? == "b\0a\0c"
+            compare_fork(r, dst)?
+            assert std.sys.Fs.read("$admin/index")? == index
+            assert primary.git(["status", "--porcelain"])?.is_empty()
+        }
+    }
+}
+
+test "fork only includes nonignored untracked files on request and keeps included builds ignored" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("sap-fork-paths-")?
+        defer tmp.close()?
+        let r = seed(tmp.path())?
+        chmod("${r.dir}/dir", 0o700)?
+        std.sys.Fs.make_dir_all("${r.dir}/cache")?
+        put("${r.dir}/cache/data", "built")?
+        put("${r.dir}/.gitignore", "cache/\nsecret\n")?
+        put("${r.dir}/secret", "private")?
+        put("${r.dir}/dir/new\nfile", "new")?
+        let _ = r.git(["rm", "--cached", "keep"])?
+        let _ = r.git(["sap", "fork", "-b", "one", "../one"])?
+        let one = r.at(tmp.join("one")?)
+        assert !std.sys.Fs.exists("${one.dir}/dir/new\nfile")? && !std.sys.Fs.exists("${one.dir}/keep")?
+        assert !std.sys.Fs.exists("${one.dir}/cache")? && !std.sys.Fs.exists("${one.dir}/secret")?
+        let _ = r.git(["sap", "fork", "--untracked", "-d", "../two", "--include=cache"])?
+        let two = r.at(tmp.join("two")?)
+        assert contents(two.dir)?.len() == contents(r.dir)?.len() - 1
+        assert !std.sys.Fs.exists("${two.dir}/secret")?
+        assert std.sys.Fs.stat("${two.dir}/dir")?.mode & 0o777 == 0o700
+        assert text("${two.dir}/dir/new\nfile")? == "new" && text("${two.dir}/cache/data")? == "built"
+        assert text("${two.dir}/keep")? == text("${r.dir}/keep")?
+        assert two.git(["status", "--porcelain", "-zuall"])? == r.git(["status", "--porcelain", "-zuall"])?
+        let _ = r.git(["sap", "new", "-d", "../clean"])?
+        assert text(tmp.join("clean/.gitignore")?)? == "cache/\n"
+    }
+}
+
+priv fn refused_fork(r: Run, move options: Vec<str> = []) -> str
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.r#test.Asserts }
+    fails { Fault, std.sys.IoError } {
+    let args: Vec<str> = ["sap", "fork", "-b", "trial", "../wt", "--print-path"]
+    args.append_move(move options)
+    let index = std.sys.Fs.read("${r.dir}/.git/index")?
+    let out = execute(r.command("git", move args), true)?
+    assert out.stdout.is_empty()
+    assert r.git(["branch", "--list", "trial"])?.is_empty()
+    assert !std.sys.Fs.exists("${r.dir}/../wt")?
+    assert matching("${r.dir}/.git", "sap-stage-")?.is_empty()
+    assert std.sys.Fs.read("${r.dir}/.git/index")? == index
+    out.stderr
+}
+
+test "fork refuses unsupported states before registration and never delegates a clean checkout" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("sap-fork-refuse-")?
+        defer tmp.close()?
+        let r = seed(tmp.path())?
+        let _ = refused_fork(r, ["HEAD"])?
+        let _ = refused_fork(r, ["--from=main"])?
+        let _ = refused_fork(r, ["--force"])?
+        let _ = refused_fork(r, ["--include", "missing"])?
+        let _ = r.reject(["sap", "fork", "-b", "trial", "inside"])?
+        assert !std.sys.Fs.exists("${r.dir}/inside")?
+        let _ = r.reject(["sap", "fork", "-b", "trial", "../line\nbreak"])?
+        assert !std.sys.Fs.exists(tmp.join("line\nbreak")?)?
+        let _ = r.git(["update-index", "--add", "--cacheinfo", "100644", std.text.repeat("1", 40), "missing"])?
+        assert refused_fork(r)?.contains("staged blob")
+        let _ = r.git(["update-index", "--force-remove", "missing"])?
+        let _ = r.git(["update-index", "--add", "--cacheinfo", "160000", r.rev()?, "sub"])?
+        assert refused_fork(r)?.contains("submodule")
+        let _ = r.git(["update-index", "--force-remove", "sub"])?
+        r.env.insert("SAP_NO_CLONE", "1")
+        assert refused_fork(r)?.contains("SAP_NO_CLONE")
+        r.env.insert("SAP_NO_CLONE", "0")
+        for flag in ["skip-worktree", "assume-unchanged"] {
+            let _ = r.git(["update-index", "--$flag", "file"])?
+            let _ = refused_fork(r)?
+            let _ = r.git(["update-index", "--no-$flag", "file"])?
+        }
+        put("${r.dir}/intent", "later")?
+        let _ = r.git(["add", "-N", "intent"])?
+        assert refused_fork(r)?.contains("intent-to-add")
+        let _ = r.git(["reset", "-q", "--", "intent"])?
+        put("${r.dir}/.git/index.lock", "busy")?
+        let _ = refused_fork(r)?
+        assert text("${r.dir}/.git/index.lock")? == "busy"
+        std.sys.Fs.remove("${r.dir}/.git/index.lock")?
+        script("${r.dir}/.git/hooks/post-checkout", "exit 1")?
+        assert refused_fork(r)?.contains("post-checkout")
+    }
+}
+
+test "fork rechecks the index and selected files after waiting for registration" {
+    provide { std.sys.Host, std.os.Libc } {
+        let binary = std.sys.Fs.resolve("../git-sap")?
+        for action in ["index", "file", "new", "delete", "head", "interrupt"] {
+            let tmp = std.r#test.TempDir.with_prefix("sap-fork-wait-")?
+            defer tmp.close()?
+            let r = seed(tmp.path())?
+            put("${r.dir}/file", "edited")?
+            let common = "${r.dir}/.git"
+            let lock = std.sys.Fs.open(common, .Read)?
+            defer std.sys.Fs.close_quiet(move lock)
+            std.sys.Fs.lock(lock, .Exclusive)?
+            let cmd = r.command(binary, ["fork", "-b", "trial", "../wt", "--untracked", "--print-path"])
+            let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+            {
+                errdefer child.abort()
+                await_trace(mut child, "waiting for worktree registration")?
+                match action {
+                    "index" => { let _ = r.git(["add", "file"])? },
+                    "file" => put("${r.dir}/file", "second")?,
+                    "new" => put("${r.dir}/new", "extra")?,
+                    "delete" => std.sys.Fs.remove("${r.dir}/keep")?,
+                    "head" => r.commit()?,
+                    _ => std.sys.Process.kill(child.pid().to_u64(), std.os.SIGTERM)?,
+                }
+                if action != "interrupt" { std.sys.Fs.lock(lock, .Unlock)? }
+            }
+            let out = child.close()?
+            if action == "interrupt" { assert out.status is .Code { code: 143 } }
+            else { assert out.status is .Code { code: 1 } }
+            assert out.stdout.is_empty()
+            assert !std.sys.Fs.exists(tmp.join("wt")?)?
+            assert matching(common, "sap-stage-")?.is_empty()
+            assert r.git(["branch", "--list", "trial"])?.is_empty()
+        }
+    }
+}
+
+test "fork rejects a conflicted index without disturbing the merge" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("sap-fork-conflict-")?
+        defer tmp.close()?
+        let r = seed(tmp.path())?
+        let _ = r.git(["checkout", "-qb", "side"])?
+        put("${r.dir}/file", "side\n")?
+        r.commit()?
+        let _ = r.git(["checkout", "-q", "main"])?
+        put("${r.dir}/file", "main\n")?
+        r.commit()?
+        let _ = r.reject(["merge", "side"])?
+        let conflict = text("${r.dir}/file")?
+        let pending = r.git(["ls-files", "-u"])?
+        assert !pending.is_empty()
+        assert refused_fork(r)?.contains("conflicts")
+        assert r.git(["ls-files", "-u"])? == pending && text("${r.dir}/file")? == conflict
+        assert r.rev("MERGE_HEAD")? == r.rev("side")?
+    }
+}
+
+test "fork refuses unsafe files and never traverses a symlink ancestor" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("sap-fork-unsafe-")?
+        defer tmp.close()?
+        let r = seed(tmp.path())?
+        std.sys.Fs.remove("${r.dir}/link")?
+        for target in ["../outside", "/etc/passwd", ".git/config"] {
+            std.sys.Fs.symlink(target, "${r.dir}/link")?
+            assert refused_fork(r)?.contains("symlink")
+            std.sys.Fs.remove("${r.dir}/link")?
+        }
+        std.sys.Fs.symlink("..", "${r.dir}/dir/up")?
+        std.sys.Fs.symlink("dir/up/../outside", "${r.dir}/link")?
+        assert refused_fork(r, ["--untracked"])?.contains("indirect symlink")
+        std.sys.Fs.remove("${r.dir}/dir/up")?
+        std.sys.Fs.remove("${r.dir}/link")?
+        std.sys.Fs.make_dir_all(tmp.join("outside")?)?
+        put(tmp.join("outside/tool")?, "private")?
+        std.sys.Fs.remove_tree("${r.dir}/dir")?
+        std.sys.Fs.symlink("../outside", "${r.dir}/dir")?
+        let _ = refused_fork(r)?
+        assert text(tmp.join("outside/tool")?)? == "private"
+        std.sys.Fs.remove("${r.dir}/dir")?
+        fifo(r, "${r.dir}/file")?
+        assert refused_fork(r)?.contains("unsupported")
+        std.sys.Fs.remove("${r.dir}/file")?
+        let _ = r.git(["init", "-q", "nested"])?
+        put("${r.dir}/nested/data", "private")?
+        let _ = refused_fork(r, ["--untracked"])?
+        let _ = r.git(["sap", "fork", "-d", "../wt"])?
+        assert !std.sys.Fs.exists(tmp.join("wt/nested")?)?
+    }
+}
+
+test "fork keeps dangling direct links and rejects case aliases on insensitive volumes" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("sap-fork-alias-")?
+        defer tmp.close()?
+        let r = seed(tmp.path())?
+        if std.sys.Fs.exists("${r.dir}/FILE")? {
+            std.sys.Fs.rename("${r.dir}/file", "${r.dir}/FILE")?
+            assert refused_fork(r)?.contains("spelling")
+            std.sys.Fs.rename("${r.dir}/FILE", "${r.dir}/file")?
+        }
+        std.sys.Fs.remove("${r.dir}/file")?
+        let _ = r.git(["sap", "fork", "-d", "../wt"])?
+        assert std.sys.Fs.read_link(tmp.join("wt/link")?)? == "file"
+        assert !std.sys.Fs.exists(tmp.join("wt/file")?)?
+        compare_fork(r, r.at(tmp.join("wt")?))?
+    }
+}
+
+test "fork preserves an empty index and bypasses a clean prewarmed slot" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("sap-fork-warm-")?
+        defer tmp.close()?
+        let r = seed(tmp.path())?
+        let _ = r.git(["sap", "warm", "main"])?
+        let _ = r.git(["rm", "-qr", "."])?
+        let _ = r.git(["sap", "fork", "-b", "empty"])?
+        let dst = r.at("${r.dir}-empty")
+        assert std.sys.Fs.list(dst.dir)?.len() == 1
+        compare_fork(r, dst)?
+        assert r.git(["sap", "doctor"])?.contains("1/1 ready")
+        let _ = r.git(["sap", "cool"])?
+    }
+}
+
+test "fork retains both layers for inspection if another writer wins after registration" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("sap-fork-install-")?
+        defer tmp.close()?
+        let r = seed(tmp.path())?
+        put("${r.dir}/file", "staged\n")?
+        let _ = r.git(["add", "file"])?
+        put("${r.dir}/file", "later\n")?
+        let index = std.sys.Fs.read("${r.dir}/.git/index")?
+        let out = intercept(r, tmp.path(), r#"if [ "$1" = worktree ] && [ "$2" = add ]; then
+    "$REAL_GIT" "$@"
+    echo foreign > ../wt/file
+    exit 0
+fi"#, ["fork", "-b", "trial", "../wt", "--print-path"])?
+        assert out.status is .Code { code: 1 } && out.stdout.is_empty() && out.stderr.contains("Inspect")
+        assert text(tmp.join("wt/file")?)? == "foreign\n"
+        let stages = matching("${r.dir}/.git", "sap-stage-")?
+        assert stages.len() == 1 && text("${stages[0]}/tree/file")? == "later\n"
+        assert std.sys.Fs.read("${r.dir}/.git/index")? == index
+        assert text("${r.dir}/file")? == "later\n"
+        r.env.insert("GIT_INDEX_FILE", "${stages[0]}/index")
+        assert r.git(["show", ":file"])? == "staged\n"
+    }
+}

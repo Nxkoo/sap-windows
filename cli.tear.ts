@@ -265,3 +265,102 @@ export const branching = test<BranchAction, BranchState, { repo: typeof history 
     if (s.last === "change-copy") collect("edited-copy")
   },
 })
+
+// Each successful fork freezes two distinct layers. A later source edit
+// must leave every existing copy alone, including its untracked selection.
+type Layers = { staged: string, working: string, extra: boolean }
+type ForkAction =
+  | { op: "fork", slot: number, extra: boolean }
+  | { op: "write" | "stage" | "restore" | "remove", slot: number }
+type ForkState = { slots: (Layers | null)[], writes: number }
+
+function openForks(dir: string) {
+  const { cwd, git, run, commit, dirtySource, close } = repository(dir)
+  commit("base")
+  dirtySource()
+  writeFileSync(`${cwd}/extra`, "private")
+  const dirs = [cwd, ...[1, 2, 3].map(i => resolve(cwd, `../agent-${i}`))]
+  let version = 0
+  let unchanged = true
+  return {
+    close,
+    act(a: ForkAction) {
+      const target = dirs[a.slot]
+      switch (a.op) {
+        case "fork": {
+          const index = readFileSync(`${cwd}/.git/index`)
+          const result = run("sap", "fork", "-d", target, "--print-path", ...(a.extra ? ["--untracked"] : []))
+          unchanged &&= readFileSync(`${cwd}/.git/index`).equals(index) &&
+            result.stdout.toString() === (result.success ? `${target}\n` : "")
+          return result.success
+        }
+        case "write": writeFileSync(`${target}/note`, `edit-${++version}`); return true
+        case "stage": return run("-C", target, "add", "note").success
+        case "restore": return run("-C", target, "restore", "note").success
+        case "remove": return run("sap", "remove", "--force", target).success
+      }
+    },
+    observe() {
+      return {
+        unchanged,
+        slots: dirs.map(root => existsSync(root) ? {
+          working: readFileSync(`${root}/note`, "utf8"),
+          staged: git("-C", root, "show", ":note"),
+          extra: existsSync(`${root}/extra`),
+        } : null),
+        registered: git("worktree", "list", "--porcelain", "-z").split("\0").filter(s => s.startsWith("worktree ")).length,
+        stages: readdirSync(`${cwd}/.git`).filter(name => name.startsWith("sap-stage-")),
+      }
+    },
+  }
+}
+
+const forkRepo = host({
+  open: ctx => openForks(ctx.dataDir),
+  close: app => app.close(),
+  act: (app, action: ForkAction) => app.act(action),
+  observe: app => app.observe(),
+})
+
+export const forks = test<ForkAction, ForkState, { repo: typeof forkRepo }>({
+  id: "sap-forks", maxSteps: 14, hosts: { repo: forkRepo },
+  state: () => ({ slots: [{ staged: "staged", working: "unstaged", extra: true }, null, null, null], writes: 0 }),
+  choices({ state: s }) {
+    const options: Choice<ForkAction>[] = []
+    s.slots.forEach((current, slot) => {
+      if (slot) {
+        for (const extra of [true, false]) options.push(choice({ op: "fork", slot, extra }, current ? 1 : 5))
+        if (current) options.push(choice({ op: "remove", slot }, 2))
+      }
+      if (current) {
+        options.push(choice({ op: "write", slot }, 3))
+        if (current.working !== current.staged) {
+          options.push(choice({ op: "stage", slot }, 2), choice({ op: "restore", slot }))
+        }
+      }
+    })
+    return options
+  },
+  act(w, a) { w.hosts.repo.send(a) },
+  reply({ state: s }, { action: a }, ok) {
+    const slot = s.slots[a.slot]
+    if (a.op === "fork") {
+      expect(ok, "only-new-paths").toEqual(slot === null)
+      if (ok) s.slots[a.slot] = { ...s.slots[0]!, extra: a.extra }
+      return
+    }
+    assert(ok === true, a.op)
+    if (a.op === "remove") s.slots[a.slot] = null
+    else if (a.op === "write") slot!.working = `edit-${++s.writes}`
+    else if (a.op === "stage") slot!.staged = slot!.working
+    else slot!.working = slot!.staged
+  },
+  check({ state: s, snapshots: { repo: actual }, collect }) {
+    expect(actual.slots, "copies-and-indexes").toEqual(s.slots)
+    expect(actual.registered, "registrations").toEqual(s.slots.filter(Boolean).length)
+    assert(actual.unchanged, "source-index-and-print-path")
+    expect(actual.stages, "no-leaked-stage").toEqual([])
+    if (actual.registered === 4) collect("three-agents")
+    if (s.slots.some(slot => slot && slot.staged !== s.slots[0]!.staged)) collect("diverged")
+  },
+})

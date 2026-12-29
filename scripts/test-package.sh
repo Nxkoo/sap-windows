@@ -37,13 +37,16 @@ export SAP_SHARE="$prefix/share"
     COMP_CWORD=2
     _sap_direct
     test "${COMPREPLY[*]}" = "--print-path"
+    COMP_WORDS=(git-sap fork --un)
+    _sap_direct
+    test "${COMPREPLY[*]}" = "--untracked"
 '
 /bin/zsh -fe -c '
     fpath=("$SAP_SHARE/zsh/site-functions" $fpath)
     autoload -Uz compinit
     compinit -D -u
     [[ $_comps[git-sap] == _git-sap ]]
-    compadd() { [[ " $* " == *" doctor "* ]] }
+    compadd() { [[ " $* " == *" doctor "* && " $* " == *" fork "* ]] }
     words=(git sap doc)
     CURRENT=2
     emulate ksh -c _git_sap
@@ -67,4 +70,16 @@ git sap list --porcelain >../list
 grep -Fqx "worktree $path" ../list
 git sap remove "$path"
 test ! -e "$path"
+printf 'staged\n' >note
+git add note
+printf 'working\n' >note
+printf 'local\n' >extra
+cp .git/index ../original-index
+fork=$(git sap fork -b trial --print-path --include target)
+test "$fork" = "$(pwd -P)-trial"
+test "$(git -C "$fork" show :note)" = staged
+test "$(cat "$fork/note")" = working
+test ! -e "$fork/extra"
+test "$(cat "$fork/target/data")" = original
+cmp .git/index ../original-index
 echo "Verified $name"

@@ -1,0 +1,64 @@
+namespace sap
+
+test "fork only accepts a fresh branch or explicit detached destination at HEAD" {
+    let (args, dirs, start, print, mode) = split_options([
+        "--untracked", "-b", "try/a", "../copy", "--include=target", "--print-path",
+    ], true)?
+    assert mode is .WithUntracked && start.is_none() && print && dirs == ["target"]
+    assert request(args, print, mode) is .Some(Request { path: "../copy", start: .Head, contents: .WithUntracked, .. })
+    assert request(["--detach", "../wt"], false, .Tracked) is .Some(Request { start: .Head, .. })
+    let bad: Vec<Vec<str>> = [
+        ["../wt"], ["../wt", "HEAD"], ["-d", "../wt", "HEAD"], ["-b", "x", "../wt", "main"],
+        ["-B", "x", "../wt"], ["--no-checkout", "../wt"], ["--force", "../wt"], ["--", "--untracked"],
+    ]
+    for words in bad { assert request(words, false, .Tracked).is_none() }
+    assert (try split_options(["-b", "try", "--from", "HEAD"], true)).is_err()
+    let (literal, _, _, _, copy) = split_options(["-b", "--untracked", "../wt"], true)?
+    assert copy is .Tracked && request(literal, false, copy).is_none()
+    let (new, _, _, _, clean) = split_options(["--untracked", "../wt"])?
+    assert clean is .Clean && new == ["--untracked", "../wt"]
+}
+
+priv fn fork_records_agree(mut t: std.Tape) -> bool {
+    let width = if t.pick(2) == 0 { 40u64 } else { 64u64 }
+    let oid = std.text.repeat("af", width / 2)
+    let names = ["-n", " \t\nλ", "x/y", "dir/:foo", "? untracked", "a"]
+    let modes = ["100644", "100755", "120000"]
+    let listing = ""
+    let wanted = ""
+    let paths: Vec<(str, bool)> = []
+    for n in 0..t.pick(8) {
+        let name = "$n/${names[t.pick(names.len())]}"
+        let untracked = t.pick(2) == 0
+        if untracked {
+            listing.push("? $name\0")
+        } else {
+            let record = "${modes[t.pick(modes.len())]} $oid 0\t$name\0"
+            listing.push("H $record")
+            wanted.push(record)
+        }
+        paths.push((move name, untracked))
+    }
+    let (files, info) = fork_entries(listing, width) ?? return false
+    if files.len() != paths.len() || !std.bytes.eq(info, wanted) { return false }
+    for i in 0..files.len() {
+        let (name, untracked) = paths[i]
+        if files[i].path != name || files[i].untracked != untracked { return false }
+    }
+    let bad = [
+        "? ../other\0", "? dir/.Git/x\0", "? repo/\0", "h 100644 $oid 0\tx\0", "S 100644 $oid 0\tx\0",
+        "M 100644 $oid 1\tx\0", "H 100644 $oid 2\tx\0", "H 160000 $oid 0\tx\0", "H 100644 $oid 0\tx",
+        "H 100644 $oid 0\t\0", "H 100644 ${std.text.repeat("z", width)} 0\tx\0", "H \t\0", "\0",
+    ]
+    listing.push(bad[t.pick(bad.len())])
+    (try fork_entries(listing, width)).is_err()
+}
+
+test "fork preserves literal paths and only feeds normal index entries to Git" {
+    verify.property(name: "fork records") { mut t => fork_records_agree(mut t) }
+}
+
+@tag("fuzz")
+test "fork rejects truncated unsafe and flagged index entries" (seed: u64, mut t: std.Tape) {
+    assert fork_records_agree(mut t)
+}
