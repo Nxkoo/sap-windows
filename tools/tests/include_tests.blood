@@ -80,6 +80,48 @@ test "include batches flat build directories and separates hard-linked outputs" 
     }
 }
 
+test "include clones a nested build in one batch and isolates links across directories" {
+    provide { std.sys.Host, std.os.Libc, Darwin } {
+        let tmp = std.r#test.TempDir.with_prefix("sap-include-subtree-")?
+        defer tmp.close()?
+        let r = seed(tmp.path())?
+        let src = "${r.dir}/cache/debug"
+        std.sys.Fs.make_dir_all("$src/objects")?
+        std.sys.Fs.make_dir_all("$src/build/bin/empty")?
+        std.sys.Fs.make_dir_all("${r.dir}/dir/cache")?
+        std.os.link("${r.dir}/keep", "$src/objects/data")?
+        std.os.link("$src/objects/data", "$src/build/bin/copy")?
+        put("$src/objects/meta", "built")?
+        script("$src/build/bin/tool", "exit 0")?
+        put("${r.dir}/dir/cache/local", "separate")?
+        // Neither leaf reaches the batching threshold on its own.
+        let log = r.trace(["sap", "fork", "-d", "../forked", "--include", "dir/cache", "--include", "cache"])?
+        assert log.contains("included 5 files in 7 directories (4 in directory clones)")
+        let dst = tmp.join("forked/cache/debug")?
+        assert std.sys.Fs.list("$dst/build/bin/empty")?.is_empty()
+        assert text(tmp.join("forked/dir/cache/local")?)? == "separate"
+        assert allocation("$dst/objects/data")?.clone_id == allocation("$src/objects/data")?.clone_id
+        assert std.sys.Fs.stat("$dst/objects/data")?.nlink == 1
+        assert std.sys.Fs.stat("$dst/build/bin/copy")?.nlink == 1
+        put("$dst/objects/data", "edited")?
+        assert text("$dst/build/bin/copy")? == text("$src/objects/data")?
+        assert text("$src/build/bin/copy")? != "edited"
+
+        // A descendant link must exclude the entire parent from batching.
+        std.sys.Fs.symlink("tool", "$src/build/bin/current")?
+        let mixed = r.native(["-d", "../mixed", "--include", "cache"])?
+        assert mixed.contains("0 in directory clones")
+        assert std.sys.Fs.read_link(tmp.join("mixed/cache/debug/build/bin/current")?)? == "tool"
+        std.sys.Fs.remove("$src/build/bin/current")?
+        tag(r, "$src/build/bin/empty")?
+        let tagged = r.native(["-d", "../tagged", "--include", "cache"])?
+        assert tagged.contains("0 in directory clones")
+        assert untagged(r, tmp.join("tagged/cache/debug/build/bin/empty")?)?
+        tag(r, "$src/objects/meta")?
+        assert refused_include(r)?.contains("extended attributes")
+    }
+}
+
 test "include batches around mixed directories and respects metadata and umask" {
     provide { std.sys.Host, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sap-include-mixed-")?

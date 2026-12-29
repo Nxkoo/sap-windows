@@ -261,6 +261,9 @@ test "fork refuses unsafe files and never traverses a symlink ancestor" {
         std.sys.Fs.symlink("../outside", "${r.dir}/dir")?
         let _ = refused_fork(r)?
         assert text(tmp.join("outside/tool")?)? == "private"
+        // A path missing beyond a symlink is not an unstaged deletion.
+        std.sys.Fs.remove(tmp.join("outside/tool")?)?
+        assert refused_fork(r)?.contains("cannot inspect dir/tool")
         std.sys.Fs.remove("${r.dir}/dir")?
         fifo(r, "${r.dir}/file")?
         assert refused_fork(r)?.contains("unsupported")
