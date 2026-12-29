@@ -136,14 +136,16 @@ test "include detects file edits and directory additions after copying" {
         std.sys.Fs.make_dir_all("$root/cache")?
         std.sys.Fs.make_dir_all("${stage.tree}/cache")?
         std.sys.write_text("$root/cache/data", "before")?
-        let dir = copy_children(repo, stage, "cache", 0, device, .None)?
+        let dir = scan_include(repo, "cache", 0, device, .None)?
+        assert !copy_children(repo, stage, dir, 0)?
         recheck_dir(repo, stage, dir)?
         std.sys.write_text("$root/cache/data", "after")?
         let edited: Option<()> = try recheck_dir(repo, stage, dir)
         assert edited.is_none()
         assert std.sys.Fs.read_text("${stage.tree}/cache/data")? == "before"
         std.sys.Fs.remove("${stage.tree}/cache/data")?
-        let again = copy_children(repo, stage, "cache", 0, device, .None)?
+        let again = scan_include(repo, "cache", 0, device, .None)?
+        assert !copy_children(repo, stage, again, 0)?
         std.sys.write_text("$root/cache/extra", "added")?
         let added: Option<()> = try recheck_dir(repo, stage, again)
         assert added.is_none()
@@ -186,23 +188,58 @@ test "a batched include checks both the private copy and the original files" {
         std.sys.Fs.make_dir_all("${stage.tree}/cache")?
         let tree = std.sys.Fs.stat(stage.tree)?
         for i in 0..4 { std.sys.write_text("$src/data-$i", "data")? }
-        let dir = copy_children(repo, stage, "cache/out", 1, tree.dev, .Some(tree.mode & 0o777))?
-        assert dir.bulk
+        let dir = scan_include(repo, "cache/out", 0, tree.dev, .Some(tree.mode & 0o777))?
+        dir.cloned = copy_children(repo, stage, dir, 1)?
+        assert dir.cloned
         recheck_dir(repo, stage, dir)?
         std.sys.Fs.rename("$dst/data-1", "$dst/other")?
-        let renamed = open_dir(dst)?
-        defer renamed.close_quiet()
-        let names: Option<()> = try check_leaf(renamed, dir, stage.tree)
+        let names: Option<()> = try check_cloned_dir(dir, stage.tree)
         assert names.is_none()
         std.sys.Fs.rename("$dst/other", "$dst/data-1")?
+        std.sys.Fs.rename("$dst/data-0", "${stage.tree}/saved")?
         std.sys.write_text("$dst/data-0", "longer")?
-        let changed = open_dir(dst)?
-        defer changed.close_quiet()
-        let metadata: Option<()> = try check_leaf(changed, dir, stage.tree)
+        let metadata: Option<()> = try check_cloned_dir(dir, stage.tree)
         assert metadata.is_none()
+        std.sys.Fs.remove("$dst/data-0")?
+        std.sys.Fs.rename("${stage.tree}/saved", "$dst/data-0")?
+        recheck_dir(repo, stage, dir)?
         std.sys.write_text("$src/data-2", "edit in source")?
         let source: Option<()> = try recheck_dir(repo, stage, dir)
         assert source.is_none()
+    }
+}
+
+test "a directory clone rejects changes beneath its first level" {
+    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, Darwin } {
+        let tmp = std.r#test.TempDir.with_prefix("sap-include-deep-")?
+        defer tmp.close()?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let repo = Repo { root: root.clone(), admin: "", common: "", commit: "", hook: "" }
+        let stage = stage_at(repo, "$root/stage")
+        let src = "$root/cache/build"
+        let dst = "${stage.tree}/cache/build"
+        std.sys.Fs.make_dir_all("$src/out")?
+        std.sys.Fs.make_dir_all("${stage.tree}/cache")?
+        let tree = std.sys.Fs.stat(stage.tree)?
+        let mask = tree.mode & 0o777
+        for i in 0..4 { std.sys.write_text("$src/data-$i", "data")? }
+        std.sys.write_text("$src/out/file", "file")?
+        let build = scan_include(repo, "cache/build", 0, tree.dev, .Some(mask))?
+        let out = scan_include(repo, "cache/build/out", 0, tree.dev, .Some(mask))?
+        assert build.eligible && out.eligible
+        build.cloned = copy_children(repo, stage, build, 1)?
+        assert build.cloned
+        out.cloned = true
+        recheck_dir(repo, stage, build)?
+        recheck_dir(repo, stage, out)?
+        std.sys.Fs.rename("$dst/out/file", "$dst/out/other")?
+        let renamed: Option<()> = try recheck_dir(repo, stage, out)
+        assert renamed.is_none()
+        std.sys.Fs.rename("$dst/out", "${stage.tree}/saved")?
+        std.sys.Fs.symlink("..", "$dst/out")?
+        let link: Option<()> = try recheck_dir(repo, stage, build)
+        let ancestor: Option<()> = try recheck_dir(repo, stage, out)
+        assert link.is_none() && ancestor.is_none()
     }
 }
 

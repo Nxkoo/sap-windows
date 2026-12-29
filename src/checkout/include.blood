@@ -75,9 +75,13 @@ priv fn include_roots(repo: Repo, stage: Stage, dirs: Vec<str>, dest: str)
 
 priv struct IncludedDir {
     path: str,
+    parent: u64,
     meta: std.sys.Stat,
     children: Vec<(str, std.sys.Stat)>,
-    bulk: bool = false,
+    files: u64 = 0,
+    eligible: bool,
+    total: u64 = 0,
+    cloned: bool = false,
 }
 
 // Keep the original relative spelling. Check the actual target separately
@@ -101,62 +105,49 @@ priv fn stays_inside(target: str, depth: u64) -> bool {
     }
 }
 
+priv fn matches_file(fd: std.os.Fd, expected: std.sys.Stat) -> bool needs { std.os.Libc, Darwin } fails { std.os.Errno } {
+    let raw = fd.fstat()?
+    std.sys.stat_meta(raw) == expected && std.sys.stat_flags(raw) == 0 && plain(fd.borrow().raw_fd())
+}
+
 priv fn included_file(dir: std.os.DirFd, path: str, name: str, expected: std.sys.Stat)
     -> std.os.Fd needs { std.os.Libc, Darwin } fails { Problem, std.os.Errno } {
     // Blood's open_at_bytes adds O_CLOEXEC. Refuse symlinks and never block on a FIFO.
     let fd = dir.open_at_bytes(name, std.os.o_nofollow() | std.os.O_NONBLOCK, 0)?
     errdefer std.os.close_quiet(move fd)
-    let raw = fd.fstat()?
-    if std.sys.stat_meta(raw) != expected || std.sys.stat_flags(raw) != 0 || !plain(fd.borrow().raw_fd()) {
+    if !matches_file(fd, expected)? {
         fail Problem { why: "changed file or extended attributes: $path/$name" }
     }
     move fd
 }
 
-// A directory clone preserves the donor's permissions. Only use it when
-// mkdir under the caller's umask would give the same result.
-priv fn clone_leaf(src: std.os.DirFd, parent: std.os.DirFd, leaf: view str, dir: IncludedDir, mask: u16, root: str)
-    -> bool needs { std.os.Libc, std.sys.FsSys, Darwin } fails { Problem, std.os.Errno } {
-    if dir.children.len() < 4 || (dir.meta.mode & 0o7777) != mask || mask & 0o700 != 0o700
-        || !plain(src.raw_fd()) { return false }
-    for (_, st) in dir.children {
-        if !(st.kind is .File) || st.mode & 0o400 == 0 { return false }
-    }
-    let path = attribute_path(root, dir.path)
-    for (name, _) in dir.children {
-        if !plain_path(mut path, name) { return false }
-    }
-    if std.sys.stat_meta(src.borrow().fstat()?) != dir.meta {
-        fail Problem { why: "directory changed before cloning: ${dir.path}" }
-    }
-    // A failed syscall leaves the destination absent. After success every
-    // validation error must abort the stage, never retry into the copy.
-    let _ = std.sys.FsSys.fclonefileat(src.raw_fd(), parent.raw_fd(), leaf.to_owned(), CLONE_NOOWNERCOPY) catch {
-        std.os.Errno { .. } => return false,
-    }
-    true
-}
-
 // The private copy must contain exactly the inspected names and independent
 // files, even when Cargo hard-linked two entries in the source.
-priv fn check_leaf(dst: std.os.DirFd, dir: IncludedDir, root: str)
+priv fn check_cloned_dir(dir: IncludedDir, root: str)
     needs { std.os.Libc, Darwin } fails { Problem, std.os.Errno } {
+    let dst = open_dir("$root/${dir.path}")?
+    defer dst.close_quiet()
     let raw = dst.borrow().fstat()?
     let meta = std.sys.stat_meta(raw)
     let files = dst.list_dir()?
     if meta.mode != dir.meta.mode || meta.dev != dir.meta.dev || meta.nlink != dir.meta.nlink
-        || std.sys.stat_flags(raw) != 0 || !plain(dst.raw_fd()) || files.len() != dir.children.len() {
+        || meta.file_id() == dir.meta.file_id() || std.sys.stat_flags(raw) != 0
+        || !plain(dst.raw_fd()) || files.len() != dir.children.len() {
         fail Problem { why: "unexpected content in cloned directory: ${dir.path}" }
     }
     // APFS can resolve a differently spelled name in fstatat.
-    let names: Set<str> = Set.with_capacity(files.len())
+    let names: Map<str, std.sys.FileKind> = Map.with_capacity(files.len())
     for file in move files {
-        if !(file.kind is .File) { fail Problem { why: "unexpected entry: ${dir.path}/${file.name}" } }
-        names.insert(move file.name)
+        if !(file.kind is .File | .Dir) { fail Problem { why: "unexpected entry: ${dir.path}/${file.name}" } }
+        names.insert(move file.name, file.kind)
     }
     let path = attribute_path(root, dir.path)
     for (name, st) in dir.children {
-        if !names.contains(name) { fail Problem { why: "missing cloned file: ${dir.path}/$name" } }
+        if !(names.get_view(name) is .Some(kind) && kind == st.kind) {
+            fail Problem { why: "missing or changed cloned entry: ${dir.path}/$name" }
+        }
+        // Every child directory has its own check through a no-follow open.
+        if st.kind is .Dir { continue }
         let info = dst.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)?
         let copy = std.sys.stat_meta(info)
         if copy.mode != st.mode || copy.len != st.len || copy.modified != st.modified
@@ -171,8 +162,8 @@ priv fn check_leaf(dst: std.os.DirFd, dir: IncludedDir, root: str)
     }
 }
 
-priv fn copy_children(repo: Repo, stage: Stage, path: str, depth: u64, device: u64, bulk_mode: Option<u16>)
-    -> IncludedDir needs { std.os.Libc, std.sys.FsSys, Darwin } fails { Problem, std.os.Errno } {
+priv fn scan_include(repo: Repo, path: str, parent: u64, device: u64, bulk_mode: Option<u16>)
+    -> IncludedDir needs { std.os.Libc, Darwin } fails { Problem, std.os.Errno } {
     let src = open_dir("${repo.root}/$path")?
     defer src.close_quiet()
     let info = src.borrow().fstat()?
@@ -182,7 +173,12 @@ priv fn copy_children(repo: Repo, stage: Stage, path: str, depth: u64, device: u
     if meta.dev != device || meta.nlink != entries.len() + 2 {
         fail Problem { why: "unexpected volume, changed entries or non-UTF-8 name in $path" }
     }
-    let children: Vec<(str, std.sys.Stat)> = Vec.with_capacity(entries.len())
+    // A clone preserves the donor's permissions. Require the same mode
+    // as mkdir under the caller's umask, at every level of the subtree.
+    let eligible = bulk_mode is .Some(mask) && (meta.mode & 0o7777) == mask && mask & 0o700 == 0o700
+        && std.sys.stat_flags(info) == 0 && plain(src.raw_fd())
+    let attrs = attribute_path(repo.root, path)
+    let dir = IncludedDir { path: path.clone(), parent, meta, children: Vec.with_capacity(entries.len()), eligible }
     for entry in move entries {
         let name = move entry.name
         let raw = src.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)?
@@ -191,9 +187,26 @@ priv fn copy_children(repo: Repo, stage: Stage, path: str, depth: u64, device: u
             || std.sys.stat_flags(raw) != 0 || st.mode & 0o6000 != 0 {
             fail Problem { why: "unsupported entry: $path/$name" }
         }
-        children.push((move name, st))
+        if st.kind is .File {
+            dir.files += 1
+            if dir.eligible && (st.mode & 0o400 == 0 || !plain_path(mut attrs, name)) { dir.eligible = false }
+        } else if !(st.kind is .Dir) {
+            dir.eligible = false
+        }
+        dir.children.push((move name, st))
     }
-    let dir = IncludedDir { path: path.clone(), meta, children: move children }
+    dir.total = dir.files
+    move dir
+}
+
+priv fn copy_children(repo: Repo, stage: Stage, dir: IncludedDir, depth: u64)
+    -> bool needs { std.os.Libc, std.sys.FsSys, Darwin } fails { Problem, std.os.Errno } {
+    let path: view str = dir.path
+    let src = open_dir("${repo.root}/$path")?
+    defer src.close_quiet()
+    if std.sys.stat_meta(src.borrow().fstat()?) != dir.meta {
+        fail Problem { why: "directory changed before cloning: $path" }
+    }
     // include_roots already made the top-level directories for check-ignore.
     // Create each descendant only once, when we know whether it can be batched.
     if depth > 0 {
@@ -201,19 +214,16 @@ priv fn copy_children(repo: Repo, stage: Stage, path: str, depth: u64, device: u
         let .Some(leaf) = std.path.file_name_view(path) else { fail Problem { why: "invalid include path: $path" } }
         let parent = open_dir("${stage.tree}/$base")?
         defer parent.close_quiet()
-        if bulk_mode is .Some(mask) && std.sys.stat_flags(info) == 0
-            && clone_leaf(src, parent, leaf, dir, mask, repo.root)? {
-            dir.bulk = true
-        } else {
-            parent.mkdir_at_bytes(leaf, (meta.mode & 0o777).to_u32())?
+        // Only a failed syscall allows a retry. Once a clone exists its
+        // entire contents must pass validation or the stage is discarded.
+        if dir.eligible && dir.total >= 4
+            && (try std.sys.FsSys.fclonefileat(src.raw_fd(), parent.raw_fd(), leaf.to_owned(), CLONE_NOOWNERCOPY)).is_ok() {
+            return true
         }
+        parent.mkdir_at_bytes(leaf, (dir.meta.mode & 0o777).to_u32())?
     }
     let dst = open_dir("${stage.tree}/$path")?
     defer dst.close_quiet()
-    if dir.bulk {
-        check_leaf(dst, dir, stage.tree)?
-        return move dir
-    }
     for (name, st) in dir.children {
         match st.kind {
             .Dir => {},
@@ -236,13 +246,14 @@ priv fn copy_children(repo: Repo, stage: Stage, path: str, depth: u64, device: u
             .Other => fail Problem { why: "special file: $path/$name" },
         }
     }
-    move dir
+    false
 }
 
 // Best effort: compare identities, modes, sizes, link counts and nanosecond
 // ctime/mtime again after the last clone. This is not an atomic snapshot.
 priv fn recheck_dir(repo: Repo, stage: Stage, dir: IncludedDir)
-    needs { std.os.Libc, std.sys.Fs } fails { Problem, std.os.Errno, std.sys.IoError } {
+    needs { std.os.Libc, std.sys.Fs, Darwin } fails { Problem, std.os.Errno, std.sys.IoError } {
+    if dir.cloned { check_cloned_dir(dir, stage.tree)? }
     let path: view str = dir.path
     let src = open_dir("${repo.root}/$path")?
     defer src.close_quiet()
@@ -265,36 +276,71 @@ priv fn recheck_dir(repo: Repo, stage: Stage, dir: IncludedDir)
     }
 }
 
-priv fn include_dirs(repo: Repo, stage: Stage, dirs: Vec<str>, dest: str, watcher: std.sys.SignalWatcher)
-    needs { Checkout } fails { Problem, std.sys.IoError, Cancelled } {
-    include_roots(repo, stage, dirs, dest)?
-    let tree = std.sys.Fs.stat(stage.tree)?
+// Record parents before children and the end of each level. Only descendants
+// have a parent index; the requested roots already exist for check-ignore.
+priv fn plan_includes(repo: Repo, dirs: Vec<str>, tree: std.sys.Stat, watcher: std.sys.SignalWatcher)
+    -> (Vec<IncludedDir>, Vec<u64>) needs { Checkout } fails { Problem, std.sys.IoError, Cancelled } {
     let bulk_mode: Option<u16> = if enabled("SAP_NO_BULK") { .None } else { .Some(tree.mode & 0o777) }
-    let level = dirs.clone()
-    let depth: u64 = 0
-    let copied: Vec<IncludedDir> = []
-    let count: u64 = 0
-    let bulk: u64 = 0
+    let level: Vec<(str, u64)> = [(path.clone(), 0u64) for path in dirs]
+    let ends: Vec<u64> = []
+    let plan: Vec<IncludedDir> = []
     while !level.is_empty() {
         check_signal(watcher)?
-        let results: Vec<Result<IncludedDir, Problem>> = std.tasks.par_map_dynamic(level.view_of(), 1) { path =>
-            try { .Ok(copy_children(repo, stage, path, depth, tree.dev, bulk_mode)?) } catch {
-                std.os.Errno { code } => .Err(Problem { why: "cannot clone $path (errno $code)" }),
+        let results: Vec<Result<IncludedDir, Problem>> = std.tasks.par_map_dynamic(level.view_of(), 1) { item =>
+            let (path, parent) = item
+            try { .Ok(scan_include(repo, path, parent, tree.dev, bulk_mode)?) } catch {
+                std.os.Errno { code } => .Err(Problem { why: "cannot inspect $path (errno $code)" }),
                 Problem { why } => .Err(Problem { why }),
             }
         }
         level.clear()
         for result in move results {
             let dir = result?
-            if dir.bulk { bulk += dir.children.len() }
-            for child in dir.children {
-                let (name, st) = child
-                if st.kind is .Dir { level.push("${dir.path}/$name") }
-                if st.kind is .File { count += 1 }
+            for (name, st) in dir.children {
+                if st.kind is .Dir { level.push(("${dir.path}/$name", plan.len())) }
             }
-            copied.push(move dir)
+            plan.push(move dir)
         }
-        depth += 1
+        ends.push(plan.len())
+    }
+    // A single link or incompatible directory disqualifies its ancestors.
+    // Eligible siblings can still be cloned independently.
+    let i = plan.len()
+    while i > dirs.len() {
+        i -= 1
+        let parent = plan[i].parent
+        let total = plan[i].total
+        plan[parent].total += total
+        if !plan[i].eligible { plan[parent].eligible = false }
+    }
+    (move plan, move ends)
+}
+
+priv fn include_dirs(repo: Repo, stage: Stage, dirs: Vec<str>, dest: str, watcher: std.sys.SignalWatcher)
+    needs { Checkout } fails { Problem, std.sys.IoError, Cancelled } {
+    include_roots(repo, stage, dirs, dest)?
+    let (copied, ends) = plan_includes(repo, dirs, std.sys.Fs.stat(stage.tree)?, watcher)?
+    let count: u64 = 0
+    let bulk: u64 = 0
+    let start = 0u64
+    for depth in 0..ends.len() {
+        check_signal(watcher)?
+        // A successful clone covers the entire subtree. Propagate that fact
+        // one level at a time so every descendant still gets verified below.
+        let level = copied.view_of()[start..ends[depth]]
+        let results: Vec<Result<bool, Problem>> = std.tasks.par_map_dynamic(level, 1) { dir =>
+            if depth > 0 && copied[dir.parent].cloned { return .Ok(true) }
+            try { .Ok(copy_children(repo, stage, dir, depth)?) } catch {
+                std.os.Errno { code } => .Err(Problem { why: "cannot clone ${dir.path} (errno $code)" }),
+                Problem { why } => .Err(Problem { why }),
+            }
+        }
+        for result in move results {
+            copied[start].cloned = result?
+            count += copied[start].files
+            if copied[start].cloned { bulk += copied[start].files }
+            start += 1
+        }
     }
     check_signal(watcher)?
     let checks: Vec<Result<(), Problem>> = std.tasks.par_map_dynamic(copied.view_of(), 1) { dir =>
