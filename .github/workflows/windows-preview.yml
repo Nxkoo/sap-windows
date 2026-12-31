@@ -1,0 +1,96 @@
+name: Windows preview
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/windows-preview.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: windows-preview-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.repository == 'Nxkoo/sap-windows' && github.ref == 'refs/heads/main'
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned Blood compiler
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archive = Join-Path $env:RUNNER_TEMP 'blood.zip'
+          Invoke-WebRequest 'https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-windows-x86_64.zip' -OutFile $archive
+          $expected = '99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb'
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected) { throw 'Blood archive checksum mismatch' }
+          $root = Join-Path $env:RUNNER_TEMP 'blood'
+          Expand-Archive $archive $root
+          $blood = @(Get-ChildItem $root -Recurse -File -Filter blood.exe)
+          if ($blood.Count -ne 1) { throw 'Expected exactly one blood.exe' }
+          $blood[0].DirectoryName | Out-File $env:GITHUB_PATH -Append -Encoding utf8
+          "BLOOD_ARCHIVE_ROOT=$root" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Build and test native Windows executable
+        shell: pwsh
+        working-directory: windows
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:BLOOD_TOOLCHAIN = 'local'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'Visual C++ build tools not found' }
+          $dev = Join-Path $vs 'Common7\Tools\VsDevCmd.bat'
+          & cmd.exe /s /c "`"$dev`" -arch=x64 -host_arch=x64 && set" | ForEach-Object {
+            if ($_ -match '^([^=]+)=(.*)$') { [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], 'Process') }
+          }
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to initialize the MSVC environment' }
+          $llvm = Join-Path $env:ProgramFiles 'LLVM\bin'
+          if (Test-Path $llvm) { $env:Path = "$llvm;$env:Path" }
+          Get-Command blood,clang,lld-link | Format-Table Name,Source
+          blood --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          blood check --all-errors
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          blood test --engine vm
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          blood build --release --target x86_64-pc-windows-msvc -o ..\git-sap.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ..\git-sap.exe --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/integration.py ..\git-sap.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Package preview
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path dist/package/notices,dist/package/tests | Out-Null
+          Copy-Item git-sap.exe,LICENSE,THIRD_PARTY_NOTICES.txt dist/package/
+          Copy-Item windows/README.md dist/package/README-WINDOWS.md
+          Copy-Item windows/tests/integration.py dist/package/tests/
+          foreach ($name in 'LICENSE','THIRD-PARTY-NOTICES.md','UNICODE-LICENSE.txt') {
+            $matches = @(Get-ChildItem $env:BLOOD_ARCHIVE_ROOT -Recurse -File -Filter $name)
+            if ($matches.Count -eq 0) { throw "Missing Blood notice: $name" }
+            Copy-Item $matches[0].FullName "dist/package/notices/Blood-$name"
+          }
+          $exeHash = (Get-FileHash dist/package/git-sap.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$exeHash  git-sap.exe" | Set-Content -Encoding ascii dist/package/SHA256SUMS.txt
+          $zip = 'sap-0.3.0-windows-x86_64-preview.1.zip'
+          Compress-Archive -Path dist/package/* -DestinationPath "dist/$zip"
+          $hash = (Get-FileHash "dist/$zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $zip" | Set-Content -Encoding ascii dist/SHA256SUMS.txt
+          Get-Content windows/RELEASE-NOTES.md | Set-Content dist/notes.md
+          Add-Content dist/notes.md "`nNative Windows GitHub Actions build and disposable-repository integration suite passed. Physical ReFS block sharing remains unmeasured."
+      - name: Publish pre-release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v0.3.0-windows-preview.1 --target "$env:GITHUB_SHA" --title "Sap 0.3.0 Windows x64 Preview 1" --prerelease --notes-file dist/notes.md dist/sap-0.3.0-windows-x86_64-preview.1.zip dist/SHA256SUMS.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -1,11 +1,54 @@
-# Sap
+# Sap · Windows
 
-## Windows preview
+**Lightweight Git worktrees that share disk space and keep edits independent.** This repository adds a Windows x64 edition to [Sap](https://github.com/rtzll/sap), written in [Blood](https://blood-lang.org/).
 
-This repository adds an independent Windows x64 port of [rtzll/sap](https://github.com/rtzll/sap) (upstream 0.3.0, `3e2caaa`), written in Blood. The original macOS implementation, documentation and license are retained.
+[Windows releases](https://github.com/Nxkoo/sap-windows/releases) · [Windows documentation](windows/README.md) · [Original macOS implementation](#macos-upstream)
 
-- Windows: [build, usage and validation](windows/README.md). ReFS/Dev Drive block cloning is conditional; NTFS uses Git's normal checkout. Windows runtime and physical space savings have not been verified.
-- macOS: the original instructions and benchmarks below apply to upstream Sap, not the Windows port.
+## Windows
+
+The Windows preview supports `new`, `fork`, `--include`, `list`, `remove` and `doctor`. On compatible ReFS/Dev Drive volumes, Windows can share blocks behind independent file copies. On NTFS, Sap uses Git's normal checkout. No hardlinks. Existing worktrees are not automatically deduplicated.
+
+### Install
+
+Download the Windows x64 ZIP from [Releases](https://github.com/Nxkoo/sap-windows/releases). Extract it into a directory of your choice, then open PowerShell in that directory.
+
+```powershell
+.\git-sap.exe --version
+$env:Path = "$PWD;$env:Path"
+git sap doctor
+```
+
+Git for Windows is required. If your Windows installation lacks the Visual C++ x64 runtime, install the [Microsoft Visual C++ Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist). The binary is unsigned. Add the executable's folder to your user PATH for permanent installation.
+
+### Build from source
+
+Install [Blood 0.0.26 (Windows x64)](https://github.com/anomalyco/blood/releases/tag/v0.0.26), [LLVM](https://github.com/llvm/llvm-project/releases) (Clang 16+ and LLD) and [Visual Studio C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with Windows SDK. From an x64 developer PowerShell:
+
+```powershell
+git clone https://github.com/Nxkoo/sap-windows.git
+cd sap-windows\windows
+blood --version
+blood check
+blood test --engine vm
+blood build --release --target x86_64-pc-windows-msvc -o ..\git-sap.exe
+cd ..
+.\git-sap.exe --version
+python .\windows\tests\integration.py .\git-sap.exe
+```
+
+The integration test requires Python 3 and creates a disposable repository. See [limitations and validation](windows/README.md).
+
+### Credits
+
+- Original Sap for macOS: [Christian Rotzoll (rtzll)](https://github.com/rtzll).
+- Windows edition and project maintenance: [Gabriel / Nxkoo](https://github.com/Nxkoo).
+- Blood compiler and runtime: [Anomaly](https://github.com/anomalyco/blood).
+
+MIT licensed. The original copyright and third-party notices are retained. The Windows edition is independently maintained.
+
+## macOS (upstream)
+
+The following documentation, media and benchmark results are from upstream Sap 0.3.0. They describe APFS and macOS only; don't interpret them as Windows measurements. The macOS source is unchanged.
 
 [![Creating a worktree for 14,811 files in pulumi/docs: Git takes 5.11 s, Twig 3.41 s and Sap 1.38 s, including the first git status.](docs/demo.gif)](docs/demo.mp4)
 

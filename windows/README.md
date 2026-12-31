@@ -3,10 +3,10 @@
 Independent port of [rtzll/sap](https://github.com/rtzll/sap), upstream commit
 `3e2caaa`, MIT. This Windows package is written in Blood 0.0.26 and keeps the
 original Git-based CLI parsing, registration, subprocess and error handling.
-The macOS implementation is unchanged in the original repository.
+The macOS implementation is retained unchanged. Original author: [Christian Rotzoll (rtzll)](https://github.com/rtzll). Windows edition and maintenance: [Gabriel / Nxkoo](https://github.com/Nxkoo).
 
 ## Run
-Build the executable as described below, then open PowerShell in the directory containing it. Requires
+Download the x64 preview from [Releases](https://github.com/Nxkoo/sap-windows/releases) or build the executable as described below, then open PowerShell in the directory containing it. Requires
 Git for Windows on PATH and the Microsoft Visual C++ x64 runtime if not already
 installed (Windows 10/11 UCRT is built in; VCRUNTIME140.dll is not bundled).
 The executable was cross-linked for Windows x64 and is unsigned.
