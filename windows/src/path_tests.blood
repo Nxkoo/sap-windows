@@ -14,3 +14,13 @@ test "normal Sap flags retain Git operands" {
     assert print
     assert contents is .Clean
 }
+
+test "inventory preserves NUL boundaries and rejects special entries" {
+    let (files, input) = ordinary_files("H 100644 abc 0\ta b.bin\0H 100755 def 0\tsrc/a\0")?
+    assert files == ["a b.bin", "src/a"]
+    assert input == "a b.bin\0src/a\0"
+    for bad in ["", "H 100644 abc 0\ta", "h 100644 abc 0\ta\0", "S 100644 abc 0\ta\0",
+        "H 160000 abc 0\ta\0", "H 120000 abc 0\ta\0", "H 100644 abc 2\ta\0"] {
+        assert (try ordinary_files(bad.clone())).is_err()
+    }
+}
