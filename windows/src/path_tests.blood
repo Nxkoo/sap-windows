@@ -1,0 +1,16 @@
+namespace sap
+test "Windows paths cannot escape the snapshot" {
+    assert safe_path("src/player.txt")
+    assert safe_path("cache/área de teste.bin")
+    for bad in ["", "../save", "a/../b", "/root", "C:/x", "a\\b", ".git/config", "a/.GIT", "foo/NUL.txt", "CON", "file.", "file ", "a/./b", "a//b", "x:y", "x?y"] {
+        assert !safe_path(bad)
+    }
+}
+test "normal Sap flags retain Git operands" {
+    let (args, dirs, start, print, contents) = split_options(["-b", "feature/ui", "--from", "main", "--include", "target\\cache", "--print-path"], false)?
+    assert args == ["-b", "feature/ui"]
+    assert dirs == ["target/cache"]
+    assert start == .Some("main")
+    assert print
+    assert contents is .Clean
+}

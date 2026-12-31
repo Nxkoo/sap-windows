@@ -1,0 +1,74 @@
+namespace sap
+priv fn require_ignored(root: str, path: str) needs { std.sys.Process } fails { Problem, std.sys.IoError } {
+    let tracked = checked_at(root, ["ls-files", "-z", "--", ":(literal,icase)$path"])?
+    if !tracked.is_empty() { fail Problem { why: "$path contains tracked files" } }
+    let check = output(git_at(root, ["check-ignore", "-q", "--", "$path/"]))?
+    if exit_code(check.status) != 0 { fail Problem { why: "$path must be ignored in both worktrees" } }
+}
+priv fn delta(root: str, staged: bool) -> std.bytes.Bytes
+    needs { std.sys.Process } fails { Problem, std.sys.IoError } {
+    let args: Vec<str> = ["diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", "--no-renames"]
+    if staged { args.push("--cached") }
+    args.push("--")
+    let result = output(git_at(root, move args))?
+    if exit_code(result.status) != 0 { fail Problem { why: "cannot capture Git diff" } }
+    std.bytes.Bytes.from_vec(move result.stdout)
+}
+priv fn apply_patch(root: str, staged: bool, bytes: [u8])
+    needs { std.sys.Process } fails { Problem, std.sys.IoError } {
+    if bytes.is_empty() { return }
+    let args: Vec<str> = ["apply", "--binary", "--whitespace=nowarn"]
+    if staged { args.push("--index") }
+    args.push("-")
+    let _ = feed(git_at(root, move args), bytes)?
+}
+priv fn snapshot_add(root: str, dest: str, args: Vec<str>, dirs: Vec<str>, contents: Contents, print_path: bool)
+    -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, WinCopy } fails { Problem, std.sys.IoError } {
+    if !plain(root)? { fail Problem { why: "source root is not an ordinary directory" } }
+    for dir in dirs { require_ignored(root, dir)?; check_path(root, dir)? }
+    let forking = !(contents is .Clean)
+    let cached = if forking { delta(root, true)? } else { std.bytes.Bytes.new() }
+    let work = if forking { delta(root, false)? } else { std.bytes.Bytes.new() }
+    let head = one_line(checked_at(root, ["rev-parse", "HEAD"])?)?
+    if forking {
+        if !(checked_at(root, ["ls-files", "-u", "-z"])?.is_empty()) { fail Problem { why: "unmerged index cannot be forked" } }
+        let entries = checked_at(root, ["ls-files", "--stage", "-z"])?
+        for entry in entries.split_views("\0") {
+            if entry.starts_with("160000 ") || entry.starts_with("120000 ") { fail Problem { why: "submodules and symbolic links are not supported for Windows fork" } }
+        }
+    }
+    let untracked = if contents is .WithUntracked { checked_at(root, ["ls-files", "--others", "--exclude-standard", "-z"])? } else { "" }
+    for rel in untracked.split_views("\0") {
+        if !rel.is_empty() { check_path(root, rel)? }
+    }
+    let code = worktree("add", args, .Normal, "", print_path)?
+    if code != 0 { return code }
+    // Do not force-remove a worktree on failure: Git, hooks or the user may have
+    // placed data there. Print its path and leave the original intact.
+    try {
+        if forking {
+            if one_line(checked_at(dest, ["rev-parse", "HEAD"])?)? != head { fail Problem { why: "HEAD changed during fork" } }
+            apply_patch(dest, true, cached)?
+            apply_patch(dest, false, work)?
+            for rel in untracked.split_views("\0") {
+                if !rel.is_empty() { copy_tree(root, dest, rel)? }
+            }
+        }
+        for dir in dirs {
+            require_ignored(dest, dir)?
+            copy_tree(root, dest, dir)?
+        }
+        if forking {
+            if !std.bytes.eq(delta(dest, true)?, cached) || !std.bytes.eq(delta(dest, false)?, work)
+                || !std.bytes.eq(delta(root, true)?, cached) || !std.bytes.eq(delta(root, false)?, work) {
+                fail Problem { why: "snapshot changed or did not match; inspect both worktrees" }
+            }
+        }
+    } catch {
+        Problem { why } => fail Problem { why: "$why; incomplete worktree retained at $dest" },
+        std.sys.IoError { path, kind } => fail Problem { why: "$path: ${kind.message()}; incomplete worktree retained at $dest" },
+    }
+    trace(if forking { "fork verified staged and unstaged diffs" } else { "included ignored directories via independent copies" })
+    if print_path { std.sys.Stdio.write_out("$dest\n")? }
+    0
+}

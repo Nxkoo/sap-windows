@@ -1,0 +1,67 @@
+namespace sap
+// Use Git for all nontrivial checkout semantics. Only an ordinary clean,
+// same-HEAD donor with ordinary index entries is eligible for the fast path.
+priv fn donor(root: str, dest: str, args: Vec<str>) -> Vec<str>
+    needs { WinCopy, std.sys.Fs, std.sys.Process, std.sys.Env } fails { Problem, std.sys.IoError } {
+    if enabled("SAP_NO_CLONE") || args.len() < 3 || args[0] != "-b"
+        || args.len() > 4 || (args.len() == 4 && args[3] != "HEAD") {
+        fail Problem { why: "not an ordinary HEAD checkout" }
+    }
+    if !no_entry(dest)? { fail Problem { why: "destination already exists" } }
+    let parent = std.path.parent_view(dest) ?? fail Problem { why: "no destination parent" }
+    // No claims about block sharing on NTFS. Copying all tracked files there
+    // offers no block-cloning win, so defer to Git instead.
+    let .Some(ofs) = volume(root) else { fail Problem { why: "unknown source volume" } }
+    let .Some(dfs) = volume(parent) else { fail Problem { why: "unknown destination volume" } }
+    if !ofs.1 || !dfs.1 || std.sys.Fs.stat(root)?.dev != std.sys.Fs.stat(parent)?.dev {
+        fail Problem { why: "not on the same block-cloning volume" }
+    }
+    ensure_outside(root, dest)?
+    if !plain(root)? || !plain(parent)? { fail Problem { why: "reparse point" } }
+    let hook = one_line(checked_at(root, ["rev-parse", "--path-format=absolute", "--git-path", "hooks/post-checkout"])?)?
+    if !no_entry(hook)? { fail Problem { why: "post-checkout hook" } }
+    let conf = output(git_at(root, ["config", "--get-regexp", "^(core\\.(hookspath|sparsecheckout|worktree)|filter\\.)"]))?
+    if exit_code(conf.status) != 1 { fail Problem { why: "special Git config or filter" } }
+    if !(checked_at(root, ["-c", "core.fsmonitor=false", "-c", "core.ignoreStat=false", "status", "--porcelain=v1", "-uno"])?.is_empty()) { fail Problem { why: "donor has changes" } }
+    let files: Vec<str> = []
+    let list = checked_at(root, ["ls-files", "--stage", "-z"])?
+    for line in list.split_views("\0") {
+        if line.is_empty() { continue }
+        if !(line.starts_with("100644 ") || line.starts_with("100755 ")) { fail Problem { why: "special index entry" } }
+        let tab = line.find("\t") ?? fail Problem { why: "invalid index entry" }
+        if !line[..tab].ends_with(" 0") { fail Problem { why: "unmerged index" } }
+        let path = line[tab + 1..line.len()].clone()
+        check_path(root, path)?
+        if !(std.sys.Fs.lstat("$root/$path")?.kind is .File) { fail Problem { why: "not a regular file" } }
+        files.push(move path)
+    }
+    move files
+}
+priv fn quick_new(dest: str, args: Vec<str>, print_path: bool) -> Option<u8>
+    needs { WinCopy, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let root = source_root() catch { _ => return .None }
+    // All rejections before registration are reversible: use Git.
+    let files = donor(root, dest, args) catch { _ => return .None }
+    let head = one_line(checked_at(root, ["rev-parse", "HEAD"])?)?
+    let code = worktree("add", args, .Register, "", print_path)?
+    if code != 0 { return .Some(code) }
+    try {
+        if one_line(checked_at(dest, ["rev-parse", "HEAD"])?)? != head { fail Problem { why: "HEAD changed" } }
+        for path in files {
+            check_path(root, path)?
+            parents(dest, path)?
+            copy_independent("$root/$path", "$dest/$path")?
+        }
+        // Fresh index has zero donor stat data; Git must check the copied bytes.
+        let _ = checked_at(dest, ["read-tree", "HEAD"])?
+        let state = checked_at(dest, ["-c", "core.fsmonitor=false", "-c", "core.ignoreStat=false", "status", "--porcelain=v1", "-uno"])?
+        if !state.is_empty() { fail Problem { why: "copied checkout differs from HEAD" } }
+        if one_line(checked_at(root, ["rev-parse", "HEAD"])?)? != head { fail Problem { why: "donor HEAD changed" } }
+    } catch {
+        Problem { why } => fail Problem { why: "$why; incomplete worktree retained at $dest" },
+        std.sys.IoError { path, kind } => fail Problem { why: "$path: ${kind.message()}; incomplete worktree retained at $dest" },
+    }
+    trace("verified ${files.len()} copied tracked files; physical ReFS extent sharing not measured")
+    if print_path { std.sys.Stdio.write_out("$dest\n")? }
+    .Some(0)
+}

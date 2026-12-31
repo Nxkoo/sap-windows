@@ -1,0 +1,116 @@
+namespace sap
+
+priv struct Problem { why: str }
+
+priv fn git(move args: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command("git")
+    cmd.args = move args
+    cmd
+}
+
+priv fn exit_code(status: std.sys.Exit) -> u8 {
+    match status {
+        .Code { code } => code,
+        .Signal { number } => 128 + number,
+        .Unknown => 1,
+    }
+}
+
+@derive(Copy)
+priv enum WorktreeMode { Normal, Register, RegisterWithoutSapHook }
+
+// User-facing commands keep Git's own terminal, diagnostics and exit code.
+priv fn worktree(action: str, args: Vec<str>, mode: WorktreeMode = .Normal, registration: str = "", print_path: bool = false)
+    -> u8 needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let argv: Vec<str> = []
+    if mode is .RegisterWithoutSapHook {
+        argv.append_move(["-c", "hook.sap-prewarm.enabled=false"])
+    }
+    argv.append_move(["worktree", action.clone()])
+    if !(mode is .Normal) { argv.push("--no-checkout") }
+    argv.append_cloned(args)
+    let cmd = git(move argv)
+    if !registration.is_empty() {
+        // Only this Git and its hooks inherit the registration scope.
+        let env: Vec<str> = []
+        for (key, value) in std.sys.Env.vars() {
+            if key != registration { env.push("$key=$value") }
+        }
+        env.push("$registration=${std.sys.Process.pid()}")
+        cmd.env = .Some(move env)
+    }
+    // Git and hooks can write progress or upstream information to stdout.
+    // Reserve that stream for the final path in scripting mode.
+    let child = std.sys.spawn_io(cmd, .{
+        stdin: .Inherit, stdout: if print_path { .Null } else { .Inherit }, stderr: .Inherit,
+        own_group: false, reset_sigpipe: true,
+    })?
+    exit_code(child.wait()?)
+}
+
+priv fn one_line(text: str) -> str fails { Problem } {
+    let raw = text.strip_suffix("\n") ?? fail Problem { why: "expected one line from Git" }
+    let line = raw.strip_suffix("\r") ?? move raw
+    if line.is_empty() || line.contains("\n") {
+        fail Problem { why: "expected one line from Git" }
+    }
+    line
+}
+
+// Don't let lossy decoding silently change a filename. Non-UTF-8 inventories
+// are a reason to hand the original add request back to Git.
+priv fn output(cmd: std.sys.Command) -> std.sys.BytesOutput
+    needs { std.sys.Process } fails { std.sys.IoError, Problem } {
+    let result = std.sys.run_bytes(cmd, 64 * 1024 * 1024)?
+    if result.truncated { fail Problem { why: "Git output exceeded 64 MiB" } }
+    result
+}
+
+priv fn decode_lossy(move bytes: Vec<u8>) -> str {
+    std.bytes.Bytes.from_vec(move bytes).into_str_lossy()
+}
+
+priv fn capture(cmd: std.sys.Command, reject_warnings: bool = false) -> str
+    needs { std.sys.Process } fails { std.sys.IoError, Problem } {
+    let result = output(cmd)?
+    if exit_code(result.status) != 0 || (reject_warnings && !result.stderr.is_empty()) {
+        let why = decode_lossy(move result.stderr).trim()
+        fail Problem { why: if why.is_empty() { "Git plumbing failed" } else { why } }
+    }
+    result.stdout.into_str() catch {
+        std.Malformed { .. } => fail Problem { why: "non-UTF-8 Git output" },
+    }
+}
+
+// IoChild drains both output pipes while feeding stdin. check-attr and
+// checkout-index take NUL-delimited paths, including embedded newlines.
+priv fn feed_status(cmd: std.sys.Command, input: [u8]) -> std.sys.Output
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    {
+        errdefer child.abort()
+        child.write_all(input)?
+    }
+    child.close()?
+}
+
+priv fn git_stdout(move result: std.sys.Output) -> str fails { Problem } {
+    if result.status is .Code { code: 0 } { return move result.stdout }
+    let why = result.stderr.trim()
+    if !why.is_empty() { fail Problem { why } }
+    fail Problem { why: match result.status {
+        .Code { code } => "Git exited with status $code",
+        .Signal { number } => "Git terminated by signal $number",
+        .Unknown => "unknown Git exit status",
+    } }
+}
+
+priv fn feed(cmd: std.sys.Command, input: [u8]) -> str
+    needs { std.sys.Process } fails { std.sys.IoError, Problem } {
+    git_stdout(feed_status(cmd, input)?)?
+}
+
+// With only a path, Git infers a branch name from the destination.
+@derive(Copy)
+priv enum Start { InferBranch, Head, Revision(view str) }
+

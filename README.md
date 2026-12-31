@@ -1,5 +1,12 @@
 # Sap
 
+## Windows preview
+
+This repository adds an independent Windows x64 port of [rtzll/sap](https://github.com/rtzll/sap) (upstream 0.3.0, `3e2caaa`), written in Blood. The original macOS implementation, documentation and license are retained.
+
+- Windows: [build, usage and validation](windows/README.md). ReFS/Dev Drive block cloning is conditional; NTFS uses Git's normal checkout. Windows runtime and physical space savings have not been verified.
+- macOS: the original instructions and benchmarks below apply to upstream Sap, not the Windows port.
+
 [![Creating a worktree for 14,811 files in pulumi/docs: Git takes 5.11 s, Twig 3.41 s and Sap 1.38 s, including the first git status.](docs/demo.gif)](docs/demo.mp4)
 
 **Git worktrees that share disk space and keep edits separate.** Sap uses APFS copy-on-write on macOS. You can also bring an existing build into the new worktree.

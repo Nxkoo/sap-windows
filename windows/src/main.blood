@@ -1,0 +1,135 @@
+namespace sap
+
+priv const HELP: str = """
+git sap — Windows edition (0.3.0-win)
+  git sap new -b <branch> [<path> [<start-point>]] [--include <dir>]
+  git sap new -b <branch> --from <start-point>
+  git sap new [--detach] <path> [<start-point>]
+  git sap fork -b <branch> [<path>] [--untracked] [--include <dir>]
+  git sap fork --detach <path> [--untracked]
+  git sap list [--porcelain]
+  git sap remove <path>
+  git sap doctor
+  git sap --version
+
+Windows copies are independent, never hardlinks. ReFS/Dev Drive can
+automatically block-clone supported file copies; NTFS copies normally.
+Pause editing/building before fork or --include. Use trusted repositories.
+Named-hook prewarming (warm/cool) is not yet supported on Windows.
+SAP_TRACE=1 shows the chosen checkout path.
+"""
+
+priv fn enabled(name: str) -> bool needs { std.sys.Env } {
+    std.sys.Env.var(name) is .Some("1")
+}
+priv fn trace(msg: str) needs { std.sys.Env, std.sys.Stdio } {
+    if enabled("SAP_TRACE") { std.sys.Stdio.eprintln("sap: $msg") }
+}
+priv fn safe_path(path: str) -> bool {
+    if path.is_empty() || path.starts_with("/") || path.contains("\\") || path.contains(":") || path.contains("\0") { return false }
+    for part in path.split_views("/") {
+        if part.is_empty() || part.contains("*") || part.contains("?") || part.contains("<") || part.contains(">") || part.contains("|") || part.contains("\"") || part == "." || part == ".." || part.ends_with(".") || part.ends_with(" ") || std.text.eq_ignore_ascii_case(part, ".git") { return false }
+        let first = part[..(part.find(".") ?? part.len())]
+        let reserved = ["con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9"]
+        for name in reserved { if std.text.eq_ignore_ascii_case(first, name) { return false } }
+    }
+    true
+}
+
+priv fn git_at(root: str, move args: Vec<str>) -> std.sys.Command {
+    let v: Vec<str> = ["-C", root.clone()]
+    v.append_move(move args)
+    git(move v)
+}
+priv fn checked_at(root: str, move args: Vec<str>) -> str
+    needs { std.sys.Process } fails { Problem, std.sys.IoError } { capture(git_at(root, move args))? }
+
+priv fn no_entry(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return true,
+        _ => ?,
+    }
+    false
+}
+
+priv fn source_root() -> str needs { std.sys.Process, std.sys.Env } fails { Problem, std.sys.IoError } {
+    for key in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"] {
+        if std.sys.Env.var(key).is_some() { fail Problem { why: "$key is set; refusing to copy snapshot" } }
+    }
+    one_line(capture(git(["rev-parse", "--show-toplevel"]))?)?
+}
+
+priv fn ensure_outside(root: str, dest: str) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let source = std.sys.Fs.stat(root)?.file_id()
+    let parent = std.path.parent_view(dest)
+    while parent is .Some(p) && !p.is_empty() {
+        if std.sys.Fs.stat(p)?.file_id() == source { fail Problem { why: "destination must be outside source worktree" } }
+        parent = std.path.parent_view(p)
+        if parent is .Some(q) && q == p { break }
+    }
+}
+priv fn add(move words: Vec<str>, forking: bool = false) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, WinCopy } fails { Problem, std.sys.IoError } {
+    let (args, dirs, start, print_path, contents) = split_options(move words, forking)?
+    if args.is_empty() || (args.len() == 1 && (args[0] == "-h" || args[0] == "--help")) {
+        std.sys.Stdio.write_out(HELP)?
+        return if args.is_empty() { 129 } else { 0 }
+    }
+    let inferred = args[0] == "-b" && args.len() == 2
+    if inferred {
+        args.push(shortcut(args[1], start, forking)?)
+        if move start is .Some(rev) { args.push(move rev) }
+    }
+    let req = request(args, print_path, contents)
+    if !forking && dirs.is_empty() && !print_path && req.is_none() {
+        check_branch_destination(args, inferred)?
+        trace("Git checkout (unsupported options)")
+        return worktree("add", args)?
+    }
+    let .Some(r) = req else { fail Problem { why: "unsupported checkout form; see git sap -h" } }
+    let path = std.sys.Fs.resolve(r.path.to_owned())?
+    let needs_copy = forking || !dirs.is_empty()
+    if path.contains("\n") || path.contains("\r") { fail Problem { why: "destination must be a single line" } }
+    if !needs_copy {
+        check_branch_destination(args, inferred)?
+        let result = quick_new(path, args, print_path)?
+        if result is .Some(code) { return code }
+        trace("Git checkout (Windows safe fallback)")
+        let code = worktree("add", args, .Normal, "", print_path)?
+        if code == 0 && print_path { std.sys.Stdio.write_out("$path\n")? }
+        return code
+    }
+    if enabled("SAP_NO_CLONE") { fail Problem { why: "fork and --include are incompatible with SAP_NO_CLONE=1" } }
+    check_destination(r.path, true, forking)?
+    let root = source_root()?
+    ensure_outside(root, path)?
+    snapshot_add(root, path, args, dirs, contents, print_path)?
+}
+priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, WinCopy } fails { Problem, std.sys.IoError } {
+    let args = std.os.args()
+    let action = args.try_remove(0) ?? "help"
+    match action {
+        "-h" | "--help" | "help" => { std.sys.Stdio.write_out(HELP)?; 0 },
+        "--version" | "-V" | "version" => { std.sys.Stdio.write_out("git-sap 0.3.0-win\n")?; 0 },
+        "doctor" => {
+            let v = capture(git(["--version"]))?
+            let root = source_root() catch { _ => "." }
+            let cap = if volume(root) is .Some((name, blocks)) { "$name (block cloning capability: $blocks)" } else { "unknown" }
+            std.sys.Stdio.write_out("git-sap 0.3.0-win\n${v}Filesystem: $cap\nCheckout: Git or verified same-HEAD copy on supported ReFS.\nCopies: Win32 CopyFileW; actual block sharing depends on volume and OS.\nPrewarming: not supported on Windows.\n")?
+            0
+        },
+        "new" | "add" => add(move args)?,
+        "fork" => add(move args, true)?,
+        "list" | "remove" => worktree(action, args)?,
+        "warm" | "cool" => fail Problem { why: "prewarming not implemented for Windows; no hook changed" },
+        _ => { std.sys.Stdio.eprintln("sap: unknown command '$action'"); 2 },
+    }
+}
+pub fn main() -> u8 {
+    provide { std.sys.Host, WinCopy, std.tasks.PoolTasks } {
+        try { run()? } catch {
+            Problem { why } => { std.sys.Stdio.eprintln("sap: $why"); 1 },
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("sap: $path: ${kind.message()}"); 1 },
+        }
+    }
+}
