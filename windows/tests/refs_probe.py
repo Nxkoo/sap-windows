@@ -76,4 +76,3 @@ with tempfile.TemporaryDirectory(prefix="sap-ab-", dir=base) as scratch:
         run(dest, "git", "restore", "--", "sample.bin")
         run(repo, "git", "worktree", "remove", dest)
 print("Clean checkouts, independent edits and cleanup passed.")
-
