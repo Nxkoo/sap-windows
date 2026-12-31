@@ -2,7 +2,7 @@ namespace sap
 // Use Git for all nontrivial checkout semantics. Only an ordinary clean,
 // same-HEAD donor with ordinary index entries is eligible for the fast path.
 priv fn donor(root: str, dest: str, args: Vec<str>) -> Vec<str>
-    needs { WinCopy, std.sys.Fs, std.sys.Process, std.sys.Env } fails { Problem, std.sys.IoError } {
+    needs { WinCopy, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Problem, std.sys.IoError } {
     if enabled("SAP_NO_CLONE") || args.len() < 3 || args[0] != "-b"
         || args.len() > 4 || (args.len() == 4 && args[3] != "HEAD") {
         fail Problem { why: "not an ordinary HEAD checkout" }
@@ -11,12 +11,14 @@ priv fn donor(root: str, dest: str, args: Vec<str>) -> Vec<str>
     let parent = std.path.parent_view(dest) ?? fail Problem { why: "no destination parent" }
     // No claims about block sharing on NTFS. Copying all tracked files there
     // offers no block-cloning win, so defer to Git instead.
+    trace("root=$root parent=$parent dest=$dest")
     let .Some(ofs) = volume(root) else { fail Problem { why: "unknown source volume" } }
     let .Some(dfs) = volume(parent) else { fail Problem { why: "unknown destination volume" } }
     if !ofs.1 || !dfs.1 || std.sys.Fs.stat(root)?.dev != std.sys.Fs.stat(parent)?.dev {
         fail Problem { why: "not on the same block-cloning volume" }
     }
-    ensure_outside(root, dest)?
+    let source_parent = std.path.parent_view(root) ?? fail Problem { why: "missing source parent" }
+    if parent.is_empty() || parent != source_parent || !safe_path(dest[parent.len() + 1..dest.len()].clone()) { fail Problem { why: "only new sibling worktrees" } }
     if !plain(root)? || !plain(parent)? { fail Problem { why: "reparse point" } }
     let hook = one_line(capture(git_at(root, ["rev-parse", "--path-format=absolute", "--git-path", "hooks/post-checkout"]), true)?)?
     if !no_entry(hook)? { fail Problem { why: "post-checkout hook" } }
@@ -81,9 +83,9 @@ priv fn checkout_inventory(root: str) -> Vec<str>
 }
 priv fn quick_new(dest: str, args: Vec<str>, print_path: bool) -> Option<u8>
     needs { WinCopy, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError } {
-    let root = source_root() catch { _ => return .None }
+    let root = source_root() catch { Problem { why } => { trace(why); return .None }, std.sys.IoError { path, kind } => { trace(path); trace(kind.message()); return .None }, }
     // All rejections before registration are reversible: use Git.
-    let files = donor(root, dest, args) catch { _ => return .None }
+    let files = donor(root, dest.replace("\\", "/"), args) catch { Problem { why } => { trace(why); return .None }, std.sys.IoError { path, kind } => { trace(path); trace(kind.message()); return .None }, }
     let head = one_line(checked_at(root, ["rev-parse", "HEAD"])?)?
     let code = worktree("add", args, .Register, "", print_path)?
     if code != 0 { return .Some(code) }

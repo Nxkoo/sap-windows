@@ -14,10 +14,10 @@ Use an x64 MSVC developer PowerShell with Windows SDK, Clang 16+ and LLD.
 Extract the official Blood 0.0.26 Windows x86_64 ZIP into a private directory.
 The GitHub release SHA-256 is
 `99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb`.
-The example uses the temporary directory from this experiment.
+Adjust the path below to your extracted compiler.
 
 ```powershell
-$b = "$env:LOCALAPPDATA\Temp\sap-blood-026-acc9f52\bin\blood.exe"
+$b = "C:\tools\blood\bin\blood.exe"
 python windows/tests/filter_checkout.py
 Push-Location windows
 & $b check
@@ -35,6 +35,16 @@ directory to exercise admission. NTFS exercises only the fallback. The test
 checks trace selection, file bytes, staged entries and status against Git.
 It does not establish physical sharing. Use refs_probe.py for separate measurements.
 
-Local validation used Git 2.45.1.windows.1 and Blood 0.0.26. The ten Git
-references, static check and three VM tests passed. Native build stopped at
-missing clang.exe. Native comparison and ReFS validation remain pending.
+### Windows validation
+
+On Windows 11 with Git 2.45.1.windows.1, the native build passed all ten
+filter cases and six integration checks on a ReFS Dev Drive. In a separate
+16 MiB random-file test, the source and copy had different file identities
+and identical mappings for all 4,096 clusters. Editing one byte changed
+only the first 4 KiB cluster in the copy. The source bytes stayed intact.
+
+Run `python windows/tests/refs_probe.py .\probe.exe S:\Projects` with an
+existing scratch directory on a quiet ReFS volume. Compare the LCN ranges
+before and after editing. Treat all-ones LCNs or missing output as inconclusive.
+Volume free-space changes include metadata and background writes. The small
+fixture does not predict speed or savings for other repositories.

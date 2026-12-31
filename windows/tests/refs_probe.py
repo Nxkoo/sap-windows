@@ -25,6 +25,9 @@ def run(path, *args):
 
 
 def extents(path):
+    # Flush delayed allocations before asking ReFS for physical mappings.
+    with path.open("r+b") as stream:
+        os.fsync(stream.fileno())
     result = subprocess.run(["fsutil", "file", "queryextents", path],
                             capture_output=True)
     print(path.name, (result.stdout + result.stderr).decode(errors="replace")[:1200])
@@ -53,6 +56,8 @@ with tempfile.TemporaryDirectory(prefix="sap-ab-", dir=base) as scratch:
         result = run(repo, *command, "-b", branch, dest)
         status = run(dest, "git", "status", "--porcelain")
         elapsed = time.perf_counter() - start
+        with (dest / "sample.bin").open("r+b") as stream:
+            os.fsync(stream.fileno())
         time.sleep(0.25)
         print(mode, round(elapsed, 3), "s, volume bytes used",
               before - shutil.disk_usage(root).free, result.stderr.decode(errors="replace"))

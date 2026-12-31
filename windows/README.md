@@ -78,11 +78,19 @@ Clang 19 and lld-link with Microsoft SDK/CRT libraries on Linux.
 - Real Git CLI integration tests: PASS with a Linux test adapter for the
   Win32 filesystem seam, with clone capability false and then true (ordinary
   independent file copies on Linux); the fast-path branch executed.
-- Windows physical/runtime test: NOT performed. The Windows desktop was
-  offline; Wine was blocked by the cloud sandbox's local socket restriction.
-- Real ReFS extent sharing, throughput/allocated physical disk size, full
-  Windows path/reparse behavior and prewarming remain unqualified. Do not call
-  this complete upstream feature parity.
+- Native ReFS checks on the current source confirmed physical block sharing
+  and independent edits in a disposable repository. See [test results and
+  reproduction](FILTER-TESTS.md). The published preview may predate this fix.
+- Full Windows path and reparse behavior and prewarming remain unqualified.
+
+## Dev Drive layout
+
+Place a clean clone in a folder like `S:\Projects\orchard`. From that folder,
+run `git sap new -b feature/auth --print-path` to create a sibling worktree.
+Both must be on the same ReFS volume. Set `$env:SAP_TRACE = "1"` to inspect
+the checkout decision. Installed filter definitions alone are allowed.
+Any reported Git attribute, special index entry or uncertain configuration
+keeps the ordinary Git checkout. Existing worktrees remain unchanged.
 
 Blood 0.0.26 runtime notices: https://github.com/anomalyco/blood/blob/v0.0.26/THIRD-PARTY-NOTICES.md
 
