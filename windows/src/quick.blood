@@ -18,22 +18,64 @@ priv fn donor(root: str, dest: str, args: Vec<str>) -> Vec<str>
     }
     ensure_outside(root, dest)?
     if !plain(root)? || !plain(parent)? { fail Problem { why: "reparse point" } }
-    let hook = one_line(checked_at(root, ["rev-parse", "--path-format=absolute", "--git-path", "hooks/post-checkout"])?)?
+    let hook = one_line(capture(git_at(root, ["rev-parse", "--path-format=absolute", "--git-path", "hooks/post-checkout"]), true)?)?
     if !no_entry(hook)? { fail Problem { why: "post-checkout hook" } }
-    let conf = output(git_at(root, ["config", "--get-regexp", "^(core\\.(hookspath|sparsecheckout|worktree)|filter\\.)"]))?
-    if exit_code(conf.status) != 1 { fail Problem { why: "special Git config or filter" } }
-    if !(checked_at(root, ["-c", "core.fsmonitor=false", "-c", "core.ignoreStat=false", "status", "--porcelain=v1", "-uno"])?.is_empty()) { fail Problem { why: "donor has changes" } }
+    let files = checkout_inventory(root)?
+    for path in files {
+        check_path(root, path)?
+        if !(std.sys.Fs.lstat("$root/$path")?.kind is .File) { fail Problem { why: "not a regular file" } }
+    }
+    move files
+}
+
+priv fn ordinary_files(list: str) -> (Vec<str>, str) fails { Problem } {
     let files: Vec<str> = []
-    let list = checked_at(root, ["ls-files", "--stage", "-z"])?
+    let paths = ""
+    if list.starts_with("\0") || list.contains("\0\0") || !list.ends_with("\0") { fail Problem { why: "empty or incomplete index" } }
     for line in list.split_views("\0") {
         if line.is_empty() { continue }
-        if !(line.starts_with("100644 ") || line.starts_with("100755 ")) { fail Problem { why: "special index entry" } }
+        if !(line.starts_with("H 100644 ") || line.starts_with("H 100755 ")) { fail Problem { why: "special index entry" } }
         let tab = line.find("\t") ?? fail Problem { why: "invalid index entry" }
         if !line[..tab].ends_with(" 0") { fail Problem { why: "unmerged index" } }
         let path = line[tab + 1..line.len()].clone()
-        check_path(root, path)?
-        if !(std.sys.Fs.lstat("$root/$path")?.kind is .File) { fail Problem { why: "not a regular file" } }
+        if !safe_path(path) { fail Problem { why: "unsafe inventory" } }
+        paths.push("$path\0")
         files.push(move path)
+    }
+    (move files, move paths)
+}
+
+priv fn checkout_inventory(root: str) -> Vec<str>
+    needs { std.sys.Process, std.sys.Env } fails { Problem, std.sys.IoError } {
+    // Conditional includes and per-worktree config may differ after registration.
+    // A filter definition alone does not select a driver for a path.
+    let conf = output(git_at(root, ["config", "--includes", "--name-only", "--get-regexp", "^(core\\.(attributesfile|hookspath|sparsecheckout|worktree)|extensions\\.worktreeconfig|includeif\\.)"]))?
+    if exit_code(conf.status) != 1 || !conf.stderr.is_empty() || !conf.stdout.is_empty() {
+        fail Problem { why: "special or uncertain Git config" }
+    }
+    for (key, value) in std.sys.Env.vars() {
+        if std.text.eq_ignore_ascii_case(key.split_views("_")[0], "git") && key.contains("_") {
+            match key {
+                "GIT_EXEC_PATH" | "GIT_PREFIX" | "GIT_PAGER" | "GIT_CONFIG_NOSYSTEM" => {},
+                "GIT_CONFIG_GLOBAL" if std.text.eq_ignore_ascii_case(value, "nul") => {},
+                _ => fail Problem { why: "Git environment override" },
+            }
+        }
+    }
+    let list = capture(git_at(root, ["ls-files", "-v", "--stage", "-z"]), true)?
+    let (files, paths) = ordinary_files(list)?
+    // --all distinguishes a literal filter=unspecified from a missing attribute.
+    // Reject any attribute, even an explicit unset, until conversions are qualified.
+    for cached in [false, true] {
+        let argv: Vec<str> = ["check-attr", "--all", "-z", "--stdin"]
+        if cached { argv.push("--cached") }
+        let result = feed_status(git_at(root, move argv), paths)?
+        if exit_code(result.status) != 0 || !result.stderr.is_empty() || !result.stdout.is_empty() {
+            fail Problem { why: "checkout attributes or warnings" }
+        }
+    }
+    if !capture(git_at(root, ["-c", "core.fsmonitor=false", "-c", "core.ignoreStat=false", "status", "--porcelain=v1", "-uno"]), true)?.is_empty() {
+        fail Problem { why: "donor has changes" }
     }
     move files
 }
